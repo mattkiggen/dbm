@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using DotSchema.Core.Exceptions;
 using DotSchema.Core.Expressions;
 
@@ -17,6 +18,8 @@ internal enum StructuredNodeKind
 internal sealed class StructuredNode
 {
     public static readonly StructuredNode NullNode = new(StructuredNodeKind.Null);
+    public static readonly StructuredNode TrueNode = new(StructuredNodeKind.Bool, text: "true", boolValue: true);
+    public static readonly StructuredNode FalseNode = new(StructuredNodeKind.Bool, text: "false", boolValue: false);
 
     public StructuredNodeKind Kind { get; }
     public string? Text { get; }
@@ -41,31 +44,68 @@ internal sealed class StructuredNode
         LineNumber = lineNumber;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static StructuredNode Scalar(string value, int lineNumber = 0) =>
         new(StructuredNodeKind.Scalar, text: value, lineNumber: lineNumber);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static StructuredNode Boolean(bool value, int lineNumber = 0) =>
-        new(StructuredNodeKind.Bool, text: value ? "true" : "false", boolValue: value, lineNumber: lineNumber);
+        lineNumber == 0
+            ? (value ? TrueNode : FalseNode)
+            : new(StructuredNodeKind.Bool, text: value ? "true" : "false", boolValue: value, lineNumber: lineNumber);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static StructuredNode Number(string rawNumber, int lineNumber = 0) =>
         new(StructuredNodeKind.Number, text: rawNumber, lineNumber: lineNumber);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static StructuredNode Array(IReadOnlyList<StructuredNode> items, int lineNumber = 0) =>
         new(StructuredNodeKind.Array, items: items, lineNumber: lineNumber);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static StructuredNode Object(IReadOnlyList<KeyValuePair<string, StructuredNode>> properties, int lineNumber = 0) =>
         new(StructuredNodeKind.Object, properties: properties, lineNumber: lineNumber);
 
     public bool TryGetProperty(string name, out StructuredNode? value)
     {
-        if (Properties is not null)
+        var props = Properties;
+        if (props is not null)
         {
-            foreach (var kvp in Properties)
+            if (props is List<KeyValuePair<string, StructuredNode>> list)
             {
-                if (string.Equals(kvp.Key, name, StringComparison.OrdinalIgnoreCase))
+                for (var i = 0; i < list.Count; i++)
                 {
-                    value = kvp.Value;
-                    return true;
+                    var kvp = list[i];
+                    if (string.Equals(kvp.Key, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        value = kvp.Value;
+                        return true;
+                    }
+                }
+            }
+            else if (props is KeyValuePair<string, StructuredNode>[] arr)
+            {
+                for (var i = 0; i < arr.Length; i++)
+                {
+                    var kvp = arr[i];
+                    if (string.Equals(kvp.Key, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        value = kvp.Value;
+                        return true;
+                    }
+                }
+            }
+            else
+            {
+                var count = props.Count;
+                for (var i = 0; i < count; i++)
+                {
+                    var kvp = props[i];
+                    if (string.Equals(kvp.Key, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        value = kvp.Value;
+                        return true;
+                    }
                 }
             }
         }
@@ -74,6 +114,7 @@ internal sealed class StructuredNode
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public StructuredNode? GetProperty(string name) =>
         TryGetProperty(name, out var value) ? value : null;
 
@@ -157,44 +198,58 @@ internal sealed class StructuredNode
             return node.BoolValue;
         }
 
-        var text = node.AsString(props)?.Trim();
-        if (string.IsNullOrEmpty(text))
-        {
-            return null;
-        }
-
-        if (bool.TryParse(text, out var parsed))
-        {
-            return parsed;
-        }
-
-        return text.ToLowerInvariant() switch
-        {
-            "1" or "yes" or "y" or "on" => true,
-            "0" or "no" or "n" or "off" => false,
-            _ => throw new ChangeLogParseException($"Invalid boolean value '{text}'.", lineNumber: node.LineNumber)
-        };
-    }
-
-    public static bool? ParseBoolString(string? text)
-    {
+        var text = node.AsString(props);
         if (string.IsNullOrWhiteSpace(text))
         {
             return null;
         }
 
-        var trimmed = text.Trim();
-        if (bool.TryParse(trimmed, out var parsed))
+        var parsed = ParseBoolSpan(text.AsSpan());
+        if (parsed.HasValue)
         {
-            return parsed;
+            return parsed.Value;
         }
 
-        return trimmed.ToLowerInvariant() switch
+        throw new ChangeLogParseException($"Invalid boolean value '{text.Trim()}'.", lineNumber: node.LineNumber);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool? ParseBoolString(string? text) =>
+        string.IsNullOrWhiteSpace(text) ? null : ParseBoolSpan(text.AsSpan());
+
+    public static bool? ParseBoolSpan(ReadOnlySpan<char> text)
+    {
+        var trimmed = text.Trim();
+        if (trimmed.IsEmpty)
         {
-            "1" or "yes" or "y" or "on" => true,
-            "0" or "no" or "n" or "off" => false,
-            _ => null
-        };
+            return null;
+        }
+
+        if (trimmed.Length == 1)
+        {
+            return trimmed[0] switch
+            {
+                '1' or 'y' or 'Y' => true,
+                '0' or 'n' or 'N' => false,
+                _ => null
+            };
+        }
+
+        if (trimmed.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("yes", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("on", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (trimmed.Equals("false", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("no", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("off", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return null;
     }
 }
 

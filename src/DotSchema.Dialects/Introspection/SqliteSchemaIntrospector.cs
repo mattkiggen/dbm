@@ -1,12 +1,25 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using DotSchema.Core.Abstractions;
 using DotSchema.Core.Snapshot;
 
 namespace DotSchema.Dialects.Introspection;
 
-public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
+public sealed partial class SqliteSchemaIntrospector : ISchemaIntrospector
 {
     public string DialectName => "sqlite";
+
+    [GeneratedRegex(@"^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:""(?:""""|[^""])*""|`(?:``|[^`])*`|\[[^\]]+\]|[A-Za-z0-9_]+)\s*\.\s*)?(?:""(?:""""|[^""])*""|`(?:``|[^`])*`|\[[^\]]+\]|[A-Za-z0-9_]+)(?:\s*\([^)]*\))?\s+AS\s+", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex CreateViewHeaderRegex();
+
+    [GeneratedRegex(@"CONSTRAINT\s+[""`\[\]]?([A-Za-z0-9_]+)[""`\[\]]?\s+PRIMARY\s+KEY", RegexOptions.IgnoreCase)]
+    private static partial Regex PrimaryKeyConstraintNameRegex();
+
+    [GeneratedRegex(@"CONSTRAINT\s+[""`\[\]]?([A-Za-z0-9_]+)[""`\[\]]?\s+FOREIGN\s+KEY\s*\(([^)]*)\)\s*REFERENCES\s+[""`\[\]]?([A-Za-z0-9_]+)[""`\[\]]?", RegexOptions.IgnoreCase)]
+    private static partial Regex ForeignKeyConstraintNameRegex();
+
+    [GeneratedRegex(@"(?:CONSTRAINT\s+[""`\[\]]?([A-Za-z0-9_]+)[""`\[\]]?\s+)?\bCHECK\s*\(", RegexOptions.IgnoreCase)]
+    private static partial Regex CheckConstraintRegex();
 
     public async Task<DatabaseSnapshot> SnapshotAsync(IDatabaseConnection connection, string? schemaName = null, CancellationToken ct = default)
     {
@@ -17,11 +30,16 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
             "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name",
             ct: ct).ConfigureAwait(false);
 
+        var typeOrd = objects.GetColumnIndex("type");
+        var nameOrd = objects.GetColumnIndex("name");
+        var sqlOrd = objects.GetColumnIndex("sql");
+
         for (var i = 0; i < objects.Rows.Count; i++)
         {
-            var type = objects.GetString(i, "type");
-            var name = objects.GetString(i, "name");
-            var ddl = objects.GetString(i, "sql");
+            var row = objects.Rows[i];
+            var type = GetStringAt(row, typeOrd);
+            var name = GetStringAt(row, nameOrd);
+            var ddl = GetStringAt(row, sqlOrd);
             if (string.IsNullOrEmpty(name))
             {
                 continue;
@@ -77,14 +95,22 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
         var columns = new List<ColumnSnapshot>(colInfo.Rows.Count);
         var pkParts = new List<(int Order, string Name)>();
 
+        var cidOrd = colInfo.GetColumnIndex("cid");
+        var colNameOrd = colInfo.GetColumnIndex("name");
+        var colTypeOrd = colInfo.GetColumnIndex("type");
+        var notNullOrd = colInfo.GetColumnIndex("notnull");
+        var dfltOrd = colInfo.GetColumnIndex("dflt_value");
+        var pkOrd = colInfo.GetColumnIndex("pk");
+
         for (var i = 0; i < colInfo.Rows.Count; i++)
         {
-            var colName = colInfo.GetString(i, "name") ?? string.Empty;
-            var colType = colInfo.GetString(i, "type") ?? string.Empty;
-            var notNull = colInfo.GetInt32(i, "notnull") != 0;
-            var dflt = NormalizeDefaultValue(colInfo.GetString(i, "dflt_value"));
-            var pkOrder = colInfo.GetInt32(i, "pk");
-            var cid = colInfo.GetInt32(i, "cid");
+            var row = colInfo.Rows[i];
+            var colName = GetStringAt(row, colNameOrd) ?? string.Empty;
+            var colType = GetStringAt(row, colTypeOrd) ?? string.Empty;
+            var notNull = GetInt32At(row, notNullOrd) != 0;
+            var dflt = NormalizeDefaultValue(GetStringAt(row, dfltOrd));
+            var pkOrder = GetInt32At(row, pkOrd);
+            var cid = GetInt32At(row, cidOrd);
 
             if (pkOrder > 0)
             {
@@ -105,10 +131,20 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
         PrimaryKeySnapshot? primaryKey = null;
         if (pkParts.Count > 0)
         {
-            var pkCols = pkParts.OrderBy(p => p.Order).Select(p => p.Name).ToList();
+            if (pkParts.Count > 1)
+            {
+                pkParts.Sort((a, b) => a.Order.CompareTo(b.Order));
+            }
+
+            var pkCols = new string[pkParts.Count];
+            for (var i = 0; i < pkParts.Count; i++)
+            {
+                pkCols[i] = pkParts[i].Name;
+            }
+
             primaryKey = new PrimaryKeySnapshot
             {
-                Name = ExtractConstraintName(ddl, "PRIMARY KEY") ?? $"PK_{tableName}",
+                Name = ExtractPrimaryKeyConstraintName(ddl) ?? $"PK_{tableName}",
                 TableName = tableName,
                 ColumnNames = pkCols
             };
@@ -117,32 +153,54 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
         // Foreign Keys
         var fkInfo = await connection.ExecuteQueryAsync($"PRAGMA foreign_key_list({quotedTable})", ct: ct).ConfigureAwait(false);
         var fkGroups = new Dictionary<int, List<(int Seq, string FromCol, string RefTable, string ToCol, string? OnDelete, string? OnUpdate)>>();
-        for (var i = 0; i < fkInfo.Rows.Count; i++)
+        if (fkInfo.Rows.Count > 0)
         {
-            var id = fkInfo.GetInt32(i, "id");
-            var seq = fkInfo.GetInt32(i, "seq");
-            var fromCol = fkInfo.GetString(i, "from") ?? string.Empty;
-            var refTable = fkInfo.GetString(i, "table") ?? string.Empty;
-            var toCol = fkInfo.GetString(i, "to") ?? string.Empty;
-            var onDelete = fkInfo.GetString(i, "on_delete");
-            var onUpdate = fkInfo.GetString(i, "on_update");
+            var fkIdOrd = fkInfo.GetColumnIndex("id");
+            var fkSeqOrd = fkInfo.GetColumnIndex("seq");
+            var fkFromOrd = fkInfo.GetColumnIndex("from");
+            var fkTableOrd = fkInfo.GetColumnIndex("table");
+            var fkToOrd = fkInfo.GetColumnIndex("to");
+            var fkOnDeleteOrd = fkInfo.GetColumnIndex("on_delete");
+            var fkOnUpdateOrd = fkInfo.GetColumnIndex("on_update");
 
-            if (!fkGroups.TryGetValue(id, out var list))
+            for (var i = 0; i < fkInfo.Rows.Count; i++)
             {
-                list = [];
-                fkGroups[id] = list;
-            }
+                var row = fkInfo.Rows[i];
+                var id = GetInt32At(row, fkIdOrd);
+                var seq = GetInt32At(row, fkSeqOrd);
+                var fromCol = GetStringAt(row, fkFromOrd) ?? string.Empty;
+                var refTable = GetStringAt(row, fkTableOrd) ?? string.Empty;
+                var toCol = GetStringAt(row, fkToOrd) ?? string.Empty;
+                var onDelete = GetStringAt(row, fkOnDeleteOrd);
+                var onUpdate = GetStringAt(row, fkOnUpdateOrd);
 
-            list.Add((seq, fromCol, refTable, toCol, onDelete, onUpdate));
+                if (!fkGroups.TryGetValue(id, out var list))
+                {
+                    list = [];
+                    fkGroups[id] = list;
+                }
+
+                list.Add((seq, fromCol, refTable, toCol, onDelete, onUpdate));
+            }
         }
 
         var foreignKeys = new List<ForeignKeySnapshot>(fkGroups.Count);
         foreach (var (_, parts) in fkGroups.OrderBy(kv => kv.Key))
         {
-            var ordered = parts.OrderBy(p => p.Seq).ToList();
-            var first = ordered[0];
-            var baseCols = ordered.Select(p => p.FromCol).ToList();
-            var refCols = ordered.Select(p => p.ToCol).ToList();
+            if (parts.Count > 1)
+            {
+                parts.Sort((a, b) => a.Seq.CompareTo(b.Seq));
+            }
+
+            var first = parts[0];
+            var baseCols = new string[parts.Count];
+            var refCols = new string[parts.Count];
+            for (var i = 0; i < parts.Count; i++)
+            {
+                baseCols[i] = parts[i].FromCol;
+                refCols[i] = parts[i].ToCol;
+            }
+
             var namedFromDdl = ExtractForeignKeyNameFromDdl(ddl, baseCols[0], first.RefTable);
             var fkName = namedFromDdl ?? $"fk_{tableName}_{string.Join('_', baseCols)}";
 
@@ -164,54 +222,77 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
         var indexes = new List<IndexSnapshot>();
         var uniqueConstraints = new List<UniqueConstraintSnapshot>();
 
-        for (var i = 0; i < idxList.Rows.Count; i++)
+        if (idxList.Rows.Count > 0)
         {
-            var idxName = idxList.GetString(i, "name");
-            if (string.IsNullOrEmpty(idxName))
-            {
-                continue;
-            }
+            var idxNameOrd = idxList.GetColumnIndex("name");
+            var idxUniqueOrd = idxList.GetColumnIndex("unique");
+            var idxOriginOrd = idxList.GetColumnIndex("origin");
 
-            var isUnique = idxList.GetInt32(i, "unique") != 0;
-            var origin = idxList.GetString(i, "origin") ?? "c";
-
-            if (origin.Equals("pk", StringComparison.OrdinalIgnoreCase))
+            for (var i = 0; i < idxList.Rows.Count; i++)
             {
-                continue;
-            }
-
-            var idxColsQuery = await connection.ExecuteQueryAsync($"PRAGMA index_info({QuoteSqlite(idxName)})", ct: ct).ConfigureAwait(false);
-            var cols = new List<(int SeqNo, string Name)>();
-            for (var c = 0; c < idxColsQuery.Rows.Count; c++)
-            {
-                var seqNo = idxColsQuery.GetInt32(c, "seqno");
-                var colName = idxColsQuery.GetString(c, "name");
-                if (!string.IsNullOrEmpty(colName))
+                var row = idxList.Rows[i];
+                var idxName = GetStringAt(row, idxNameOrd);
+                if (string.IsNullOrEmpty(idxName))
                 {
-                    cols.Add((seqNo, colName));
+                    continue;
                 }
-            }
 
-            var orderedCols = cols.OrderBy(c => c.SeqNo).Select(c => c.Name).ToList();
+                var isUnique = GetInt32At(row, idxUniqueOrd) != 0;
+                var origin = GetStringAt(row, idxOriginOrd) ?? "c";
 
-            if (origin.Equals("u", StringComparison.OrdinalIgnoreCase))
-            {
-                uniqueConstraints.Add(new UniqueConstraintSnapshot
+                if (origin.Equals("pk", StringComparison.OrdinalIgnoreCase))
                 {
-                    Name = idxName,
-                    TableName = tableName,
-                    ColumnNames = orderedCols
-                });
-            }
-            else
-            {
-                indexes.Add(new IndexSnapshot
+                    continue;
+                }
+
+                var idxColsQuery = await connection.ExecuteQueryAsync($"PRAGMA index_info({QuoteSqlite(idxName)})", ct: ct).ConfigureAwait(false);
+                var cols = new List<(int SeqNo, string Name)>(idxColsQuery.Rows.Count);
+                if (idxColsQuery.Rows.Count > 0)
                 {
-                    Name = idxName,
-                    TableName = tableName,
-                    Unique = isUnique,
-                    ColumnNames = orderedCols
-                });
+                    var seqNoOrd = idxColsQuery.GetColumnIndex("seqno");
+                    var infoNameOrd = idxColsQuery.GetColumnIndex("name");
+                    for (var c = 0; c < idxColsQuery.Rows.Count; c++)
+                    {
+                        var infoRow = idxColsQuery.Rows[c];
+                        var seqNo = GetInt32At(infoRow, seqNoOrd);
+                        var colName = GetStringAt(infoRow, infoNameOrd);
+                        if (!string.IsNullOrEmpty(colName))
+                        {
+                            cols.Add((seqNo, colName));
+                        }
+                    }
+                }
+
+                if (cols.Count > 1)
+                {
+                    cols.Sort((a, b) => a.SeqNo.CompareTo(b.SeqNo));
+                }
+
+                var orderedCols = new string[cols.Count];
+                for (var c = 0; c < cols.Count; c++)
+                {
+                    orderedCols[c] = cols[c].Name;
+                }
+
+                if (origin.Equals("u", StringComparison.OrdinalIgnoreCase))
+                {
+                    uniqueConstraints.Add(new UniqueConstraintSnapshot
+                    {
+                        Name = idxName,
+                        TableName = tableName,
+                        ColumnNames = orderedCols
+                    });
+                }
+                else
+                {
+                    indexes.Add(new IndexSnapshot
+                    {
+                        Name = idxName,
+                        TableName = tableName,
+                        Unique = isUnique,
+                        ColumnNames = orderedCols
+                    });
+                }
             }
         }
 
@@ -248,9 +329,10 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
         }
 
         var result = await connection.ExecuteQueryAsync($"PRAGMA table_info({QuoteSqlite(tableName)})", ct: ct).ConfigureAwait(false);
+        var nameOrd = result.GetColumnIndex("name");
         for (var i = 0; i < result.Rows.Count; i++)
         {
-            if (string.Equals(result.GetString(i, "name"), columnName, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(GetStringAt(result.Rows[i], nameOrd), columnName, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -277,25 +359,46 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
         {
             var expected = columnNames.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             var idxList = await connection.ExecuteQueryAsync($"PRAGMA index_list({QuoteSqlite(tableName)})", ct: ct).ConfigureAwait(false);
+            var idxNameOrd = idxList.GetColumnIndex("name");
             for (var i = 0; i < idxList.Rows.Count; i++)
             {
-                var name = idxList.GetString(i, "name");
+                var name = GetStringAt(idxList.Rows[i], idxNameOrd);
                 if (string.IsNullOrEmpty(name))
                 {
                     continue;
                 }
 
                 var info = await connection.ExecuteQueryAsync($"PRAGMA index_info({QuoteSqlite(name)})", ct: ct).ConfigureAwait(false);
-                var cols = new List<(int Seq, string Name)>();
+                var seqOrd = info.GetColumnIndex("seqno");
+                var colNameOrd = info.GetColumnIndex("name");
+                var cols = new List<(int Seq, string Name)>(info.Rows.Count);
                 for (var c = 0; c < info.Rows.Count; c++)
                 {
-                    cols.Add((info.GetInt32(c, "seqno"), info.GetString(c, "name") ?? string.Empty));
+                    var row = info.Rows[c];
+                    cols.Add((GetInt32At(row, seqOrd), GetStringAt(row, colNameOrd) ?? string.Empty));
                 }
 
-                var ordered = cols.OrderBy(c => c.Seq).Select(c => c.Name).ToArray();
-                if (ordered.Length == expected.Length && ordered.Zip(expected).All(p => p.First.Equals(p.Second, StringComparison.OrdinalIgnoreCase)))
+                if (cols.Count > 1)
                 {
-                    return true;
+                    cols.Sort((a, b) => a.Seq.CompareTo(b.Seq));
+                }
+
+                if (cols.Count == expected.Length)
+                {
+                    var allMatch = true;
+                    for (var c = 0; c < expected.Length; c++)
+                    {
+                        if (!cols[c].Name.Equals(expected[c], StringComparison.OrdinalIgnoreCase))
+                        {
+                            allMatch = false;
+                            break;
+                        }
+                    }
+
+                    if (allMatch)
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -432,32 +535,29 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
             return ddl;
         }
 
-        var m = Regex.Match(
-            ddl,
-            @"^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:""(?:""""|[^""])*""|`(?:``|[^`])*`|\[[^\]]+\]|[A-Za-z0-9_]+)\s*\.\s*)?(?:""(?:""""|[^""])*""|`(?:``|[^`])*`|\[[^\]]+\]|[A-Za-z0-9_]+)(?:\s*\([^)]*\))?\s+AS\s+",
-            RegexOptions.IgnoreCase | RegexOptions.Singleline,
-            TimeSpan.FromSeconds(1));
-
+        var m = CreateViewHeaderRegex().Match(ddl);
         var body = m.Success ? ddl[m.Length..] : ddl;
         return body.Trim().TrimEnd(';').Trim();
     }
 
     private static string QuoteSqlite(string name) =>
-        $"\"{name.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+        name.IndexOf('"') < 0
+            ? $"\"{name}\""
+            : $"\"{name.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
 
     private static string? NormalizeFkAction(string? action) =>
         string.IsNullOrWhiteSpace(action) || action.Equals("NO ACTION", StringComparison.OrdinalIgnoreCase)
             ? null
             : action.ToUpperInvariant();
 
-    private static string? ExtractConstraintName(string? ddl, string keyword)
+    private static string? ExtractPrimaryKeyConstraintName(string? ddl)
     {
         if (string.IsNullOrWhiteSpace(ddl))
         {
             return null;
         }
 
-        var m = Regex.Match(ddl, $@"CONSTRAINT\s+[""`\[\]]?([A-Za-z0-9_]+)[""`\[\]]?\s+{Regex.Escape(keyword)}", RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
+        var m = PrimaryKeyConstraintNameRegex().Match(ddl);
         return m.Success ? m.Groups[1].Value : null;
     }
 
@@ -468,9 +568,46 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
             return null;
         }
 
-        var pattern = $@"CONSTRAINT\s+[""`\[\]]?([A-Za-z0-9_]+)[""`\[\]]?\s+FOREIGN\s+KEY\s*\([^)]*\b{Regex.Escape(firstColumn)}\b[^)]*\)\s*REFERENCES\s+[""`\[\]]?{Regex.Escape(refTable)}[""`\[\]]?";
-        var m = Regex.Match(ddl, pattern, RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
-        return m.Success ? m.Groups[1].Value : null;
+        foreach (Match m in ForeignKeyConstraintNameRegex().Matches(ddl))
+        {
+            if (!m.Groups[3].ValueSpan.Equals(refTable.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (ContainsIdentifierToken(m.Groups[2].ValueSpan, firstColumn.AsSpan()))
+            {
+                return m.Groups[1].Value;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool ContainsIdentifierToken(ReadOnlySpan<char> list, ReadOnlySpan<char> target)
+    {
+        var pos = 0;
+        while (pos < list.Length)
+        {
+            var rel = list[pos..].IndexOf(target, StringComparison.OrdinalIgnoreCase);
+            if (rel < 0)
+            {
+                return false;
+            }
+
+            var start = pos + rel;
+            var end = start + target.Length;
+            var beforeOk = start == 0 || (!char.IsAsciiLetterOrDigit(list[start - 1]) && list[start - 1] != '_');
+            var afterOk = end >= list.Length || (!char.IsAsciiLetterOrDigit(list[end]) && list[end] != '_');
+            if (beforeOk && afterOk)
+            {
+                return true;
+            }
+
+            pos = end;
+        }
+
+        return false;
     }
 
     internal static List<CheckConstraintSnapshot> ParseCheckConstraints(string tableName, string? ddl)
@@ -481,18 +618,19 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
             return results;
         }
 
+        var regex = CheckConstraintRegex();
         var idx = 0;
         var counter = 1;
         while (idx < ddl.Length)
         {
-            var m = Regex.Match(ddl[idx..], @"(?:CONSTRAINT\s+[""`\[\]]?([A-Za-z0-9_]+)[""`\[\]]?\s+)?\bCHECK\s*\(", RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
+            var m = regex.Match(ddl, idx);
             if (!m.Success)
             {
                 break;
             }
 
             var constraintName = m.Groups[1].Success ? m.Groups[1].Value : $"chk_{tableName}_{counter++}";
-            var openParen = idx + m.Index + m.Length - 1;
+            var openParen = m.Index + m.Length - 1;
             var closeParen = FindMatchingParen(ddl, openParen);
             if (closeParen < 0)
             {
@@ -511,6 +649,42 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
         }
 
         return results;
+    }
+
+    private static string? GetStringAt(IReadOnlyList<object?> row, int ordinal)
+    {
+        if (ordinal < 0 || ordinal >= row.Count)
+        {
+            return null;
+        }
+
+        var value = row[ordinal];
+        return value is null || value == DBNull.Value ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
+    }
+
+    private static int GetInt32At(IReadOnlyList<object?> row, int ordinal, int defaultValue = 0)
+    {
+        if (ordinal < 0 || ordinal >= row.Count)
+        {
+            return defaultValue;
+        }
+
+        var value = row[ordinal];
+        if (value is null || value == DBNull.Value)
+        {
+            return defaultValue;
+        }
+
+        return value switch
+        {
+            int i => i,
+            long l => (int)l,
+            short s => s,
+            byte b => b,
+            _ => int.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                ? parsed
+                : defaultValue
+        };
     }
 
     private static int FindMatchingParen(string text, int openIndex)

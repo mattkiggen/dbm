@@ -393,4 +393,42 @@ public sealed class CliAppTests
         // With --force succeeds
         Assert.Equal(0, await app.RunAsync(["init", "project", "--project-dir=/newproj", "--force"]));
     }
+
+    [Fact]
+    public async Task Lazy_ServiceFactory_Is_Skipped_For_Version_Help_Init_And_Errors()
+    {
+        var factoryCalls = 0;
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var written = new Dictionary<string, string>(StringComparer.Ordinal);
+        var service = new FakeDotSchemaService();
+
+        var app = new CliApp(
+            serviceFactory: () =>
+            {
+                factoryCalls++;
+                return service;
+            },
+            stdout,
+            stderr,
+            environmentVariables: new Dictionary<string, string>(),
+            workingDirectory: "/work",
+            fileExists: written.ContainsKey,
+            readAllText: p => written[p],
+            writeAllText: (p, c) => written[p] = c);
+
+        Assert.Equal(0, await app.RunAsync(["--version"]));
+        Assert.Equal(0, await app.RunAsync(["--help"]));
+        Assert.Equal(0, await app.RunAsync(["help", "update"]));
+        Assert.Equal(0, await app.RunAsync(["update", "--help"]));
+        Assert.Equal(0, await app.RunAsync(["init", "project", "--project-dir=/lazy"]));
+        Assert.Equal(1, await app.RunAsync(["unknown-cmd"]));
+        Assert.Equal(1, await app.RunAsync(["update", "--unknown-flag"]));
+        Assert.Equal(0, factoryCalls);
+
+        Assert.Equal(0, await app.RunAsync(["status"]));
+        Assert.Equal(1, factoryCalls);
+        Assert.Equal(0, await app.RunAsync(["validate"]));
+        Assert.Equal(1, factoryCalls);
+    }
 }

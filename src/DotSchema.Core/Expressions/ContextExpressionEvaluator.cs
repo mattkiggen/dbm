@@ -7,22 +7,40 @@ public static class ContextExpressionEvaluator
 {
     public static bool Matches(string? changeSetContextExpression, IEnumerable<string>? runtimeContexts)
     {
-        if (string.IsNullOrWhiteSpace(changeSetContextExpression))
+        if (string.IsNullOrWhiteSpace(changeSetContextExpression) || runtimeContexts is null)
         {
             return true;
         }
 
-        if (runtimeContexts is null)
+        if (runtimeContexts is IReadOnlyCollection<string> { Count: 0 })
         {
             return true;
+        }
+
+        if (runtimeContexts is IReadOnlyList<string> list && list.Count == 1)
+        {
+            return Matches(changeSetContextExpression, list[0]);
         }
 
         var activeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var ctx in runtimeContexts)
         {
-            foreach (var part in BooleanExpressionEvaluator.ParseTermList(ctx))
+            if (string.IsNullOrWhiteSpace(ctx))
             {
-                activeSet.Add(part);
+                continue;
+            }
+
+            if (ctx.IndexOf(',') < 0)
+            {
+                activeSet.Add(ctx.Trim());
+            }
+            else
+            {
+                var parts = BooleanExpressionEvaluator.ParseTermList(ctx);
+                for (var i = 0; i < parts.Count; i++)
+                {
+                    activeSet.Add(parts[i]);
+                }
             }
         }
 
@@ -36,11 +54,12 @@ public static class ContextExpressionEvaluator
 
     public static bool Matches(string? changeSetContextExpression, string? runtimeContextsCsv)
     {
-        if (string.IsNullOrWhiteSpace(runtimeContextsCsv))
+        if (string.IsNullOrWhiteSpace(changeSetContextExpression) || string.IsNullOrWhiteSpace(runtimeContextsCsv))
         {
             return true;
         }
 
-        return Matches(changeSetContextExpression, BooleanExpressionEvaluator.ParseTermList(runtimeContextsCsv));
+        var activeSet = BooleanExpressionEvaluator.GetCachedTermSet(runtimeContextsCsv);
+        return activeSet is null || BooleanExpressionEvaluator.Evaluate(changeSetContextExpression, activeSet);
     }
 }

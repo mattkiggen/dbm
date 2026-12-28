@@ -132,13 +132,168 @@ public abstract class AdoNetDatabaseConnectionBase : IDatabaseConnection
                 rows.Add(row);
             }
 
-            return new QueryResult(columns, rows);
+            return rows.Count == 0 ? new QueryResult(columns, []) : new QueryResult(columns, rows);
         }
         catch (DbException ex)
         {
             throw new DatabaseExecutionException($"Failed executing query SQL on '{DialectName}': {ex.Message}", failedSql: sql, innerException: ex);
         }
     }
+
+    public virtual async Task<int> ExecuteBatchNonQueryAsync(
+        IReadOnlyList<SqlStatement> statements,
+        IDatabaseTransaction? transaction = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(statements);
+        if (statements.Count == 0)
+        {
+            return 0;
+        }
+
+        if (statements.Count == 1)
+        {
+            var single = statements[0];
+            return await ExecuteNonQueryAsync(single.Sql, single.Parameters, transaction, ct).ConfigureAwait(false);
+        }
+
+        var conn = GetOpenConnection();
+        var dbTx = UnwrapTransaction(transaction);
+
+        if (conn.CanCreateBatch)
+        {
+            await using var batch = conn.CreateBatch();
+            batch.Transaction = dbTx;
+            for (var i = 0; i < statements.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var stmt = statements[i];
+                var batchCmd = batch.CreateBatchCommand();
+                batchCmd.CommandText = stmt.Sql;
+                if (stmt.Parameters is { Count: > 0 } ps)
+                {
+                    for (var p = 0; p < ps.Count; p++)
+                    {
+                        var sp = ps[p];
+                        var dbParam = batchCmd.CreateParameter();
+                        dbParam.ParameterName = NormalizeParameterName(sp.Name);
+                        dbParam.Value = sp.Value ?? DBNull.Value;
+                        batchCmd.Parameters.Add(dbParam);
+                    }
+                }
+
+                batch.BatchCommands.Add(batchCmd);
+            }
+
+            try
+            {
+                return await batch.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            catch (DbException ex)
+            {
+                throw new DatabaseExecutionException($"Failed executing batch SQL on '{DialectName}': {ex.Message}", failedSql: statements[0].Sql, innerException: ex);
+            }
+        }
+
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = dbTx;
+        var totalAffected = 0;
+        var currentSql = string.Empty;
+        try
+        {
+            for (var i = 0; i < statements.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var stmt = statements[i];
+                currentSql = stmt.Sql;
+                cmd.CommandText = stmt.Sql;
+                cmd.Parameters.Clear();
+
+                if (stmt.Parameters is { Count: > 0 } ps)
+                {
+                    for (var p = 0; p < ps.Count; p++)
+                    {
+                        var sp = ps[p];
+                        var dbParam = cmd.CreateParameter();
+                        dbParam.ParameterName = NormalizeParameterName(sp.Name);
+                        dbParam.Value = sp.Value ?? DBNull.Value;
+                        cmd.Parameters.Add(dbParam);
+                    }
+                }
+
+                totalAffected += await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            return totalAffected;
+        }
+        catch (DbException ex)
+        {
+            throw new DatabaseExecutionException($"Failed executing SQL on '{DialectName}': {ex.Message}", failedSql: currentSql, innerException: ex);
+        }
+    }
+
+    public virtual async Task<int> ExecuteParameterizedBatchAsync(
+        string sql,
+        IReadOnlyList<IReadOnlyList<SqlParameterValue>> parameterSets,
+        IDatabaseTransaction? transaction = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(sql);
+        ArgumentNullException.ThrowIfNull(parameterSets);
+        if (parameterSets.Count == 0)
+        {
+            return 0;
+        }
+
+        if (parameterSets.Count == 1)
+        {
+            return await ExecuteNonQueryAsync(sql, parameterSets[0], transaction, ct).ConfigureAwait(false);
+        }
+
+        var conn = GetOpenConnection();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.Transaction = UnwrapTransaction(transaction);
+
+        var firstRow = parameterSets[0];
+        var boundParams = new DbParameter[firstRow.Count];
+        for (var j = 0; j < firstRow.Count; j++)
+        {
+            var sp = firstRow[j];
+            var dbParam = cmd.CreateParameter();
+            dbParam.ParameterName = NormalizeParameterName(sp.Name);
+            dbParam.Value = sp.Value ?? DBNull.Value;
+            cmd.Parameters.Add(dbParam);
+            boundParams[j] = dbParam;
+        }
+
+        try
+        {
+            await cmd.PrepareAsync(ct).ConfigureAwait(false);
+            var totalAffected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+            for (var i = 1; i < parameterSets.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var row = parameterSets[i];
+                for (var j = 0; j < boundParams.Length; j++)
+                {
+                    boundParams[j].Value = row[j].Value ?? DBNull.Value;
+                }
+
+                totalAffected += await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            return totalAffected;
+        }
+        catch (DbException ex)
+        {
+            throw new DatabaseExecutionException($"Failed executing SQL on '{DialectName}': {ex.Message}", failedSql: sql, innerException: ex);
+        }
+    }
+
+    protected static DbTransaction? UnwrapTransaction(IDatabaseTransaction? transaction) =>
+        transaction is AdoNetTransaction adoTx ? adoTx.InnerTransaction : null;
 
     private DbCommand CreateCommand(
         DbConnection conn,
@@ -148,16 +303,13 @@ public abstract class AdoNetDatabaseConnectionBase : IDatabaseConnection
     {
         var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
-
-        if (transaction is AdoNetTransaction adoTx)
-        {
-            cmd.Transaction = adoTx.InnerTransaction;
-        }
+        cmd.Transaction = UnwrapTransaction(transaction);
 
         if (parameters is { Count: > 0 })
         {
-            foreach (var p in parameters)
+            for (var i = 0; i < parameters.Count; i++)
             {
+                var p = parameters[i];
                 var dbParam = cmd.CreateParameter();
                 dbParam.ParameterName = NormalizeParameterName(p.Name);
                 dbParam.Value = p.Value ?? DBNull.Value;

@@ -5,15 +5,17 @@ namespace DotSchema.Core.Expressions;
 /// <summary>
 /// Resolves Liquibase <c>${key}</c> changelog properties with layered precedence:
 /// CLI &gt; Environment &gt; Defaults file &gt; ChangeLog properties.
+/// Uses a copy-on-write parent scope chain so <see cref="CreateChildScope"/> is O(1).
 /// </summary>
 public sealed class PropertySubstitutor
 {
     private const int MaxExpansionDepth = 16;
 
-    private readonly Dictionary<string, string> _cliProperties;
-    private readonly Dictionary<string, string> _envProperties;
-    private readonly Dictionary<string, string> _defaultsProperties;
-    private readonly Dictionary<string, string> _changeLogProperties;
+    private readonly PropertySubstitutor? _parent;
+    private readonly Dictionary<string, string>? _cliProperties;
+    private readonly Dictionary<string, string>? _envProperties;
+    private readonly Dictionary<string, string>? _defaultsProperties;
+    private Dictionary<string, string>? _changeLogProperties;
 
     public PropertySubstitutor(
         IReadOnlyDictionary<string, string>? cliProperties = null,
@@ -21,10 +23,18 @@ public sealed class PropertySubstitutor
         IReadOnlyDictionary<string, string>? defaultsProperties = null,
         IReadOnlyDictionary<string, string>? changeLogProperties = null)
     {
-        _cliProperties = CopyDict(cliProperties);
-        _envProperties = CopyDict(envProperties);
-        _defaultsProperties = CopyDict(defaultsProperties);
-        _changeLogProperties = CopyDict(changeLogProperties);
+        _cliProperties = CopyDictIfNonEmpty(cliProperties);
+        _envProperties = CopyDictIfNonEmpty(envProperties);
+        _defaultsProperties = CopyDictIfNonEmpty(defaultsProperties);
+        _changeLogProperties = CopyDictIfNonEmpty(changeLogProperties);
+    }
+
+    private PropertySubstitutor(PropertySubstitutor parent)
+    {
+        _parent = parent;
+        _cliProperties = parent._cliProperties;
+        _envProperties = parent._envProperties;
+        _defaultsProperties = parent._defaultsProperties;
     }
 
     public static PropertySubstitutor CreateWithEnvironment(
@@ -47,10 +57,13 @@ public sealed class PropertySubstitutor
     public void SetChangeLogProperty(string name, string value, bool overwriteExisting = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        if (overwriteExisting || !_changeLogProperties.ContainsKey(name))
+        if (!overwriteExisting && HasChangeLogProperty(name))
         {
-            _changeLogProperties[name] = value;
+            return;
         }
+
+        _changeLogProperties ??= new Dictionary<string, string>(StringComparer.Ordinal);
+        _changeLogProperties[name] = value;
     }
 
     public void SetChangeLogProperties(IReadOnlyDictionary<string, string> properties, bool overwriteExisting = false)
@@ -64,27 +77,73 @@ public sealed class PropertySubstitutor
 
     public bool TryGetValue(string name, out string? value)
     {
-        if (_cliProperties.TryGetValue(name, out value))
+        if (_cliProperties is not null && _cliProperties.TryGetValue(name, out value))
         {
             return true;
         }
 
-        if (_envProperties.TryGetValue(name, out value))
+        if (_envProperties is not null && _envProperties.TryGetValue(name, out value))
         {
             return true;
         }
 
-        if (_defaultsProperties.TryGetValue(name, out value))
+        if (_defaultsProperties is not null && _defaultsProperties.TryGetValue(name, out value))
         {
             return true;
         }
 
-        if (_changeLogProperties.TryGetValue(name, out value))
+        for (var scope = this; scope is not null; scope = scope._parent)
         {
-            return true;
+            if (scope._changeLogProperties is not null && scope._changeLogProperties.TryGetValue(name, out value))
+            {
+                return true;
+            }
         }
 
         value = null;
+        return false;
+    }
+
+    private bool TryGetValue(ReadOnlySpan<char> name, out string? value)
+    {
+        if (_cliProperties is not null && _cliProperties.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out value))
+        {
+            return true;
+        }
+
+        if (_envProperties is not null && _envProperties.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out value))
+        {
+            return true;
+        }
+
+        if (_defaultsProperties is not null && _defaultsProperties.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out value))
+        {
+            return true;
+        }
+
+        for (var scope = this; scope is not null; scope = scope._parent)
+        {
+            if (scope._changeLogProperties is not null &&
+                scope._changeLogProperties.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out value))
+            {
+                return true;
+            }
+        }
+
+        value = null;
+        return false;
+    }
+
+    private bool HasChangeLogProperty(string name)
+    {
+        for (var scope = this; scope is not null; scope = scope._parent)
+        {
+            if (scope._changeLogProperties is not null && scope._changeLogProperties.ContainsKey(name))
+            {
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -106,7 +165,7 @@ public sealed class PropertySubstitutor
 
     public string? Substitute(string? input)
     {
-        if (string.IsNullOrEmpty(input) || !input.Contains("${", StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(input) || input.IndexOf("${", StringComparison.Ordinal) < 0)
         {
             return input;
         }
@@ -116,63 +175,109 @@ public sealed class PropertySubstitutor
 
     public string SubstituteRequired(string input) => Substitute(input) ?? string.Empty;
 
-    public PropertySubstitutor CreateChildScope()
-    {
-        return new PropertySubstitutor(
-            _cliProperties,
-            _envProperties,
-            _defaultsProperties,
-            _changeLogProperties);
-    }
+    public PropertySubstitutor CreateChildScope() => new(this);
 
     private string SubstituteInternal(string input, int depth)
     {
-        if (depth >= MaxExpansionDepth || !input.Contains("${", StringComparison.Ordinal))
+        if (depth >= MaxExpansionDepth)
         {
             return input;
         }
 
-        var sb = new StringBuilder(input.Length);
-        var i = 0;
-        var changed = false;
-
-        while (i < input.Length)
+        var span = input.AsSpan();
+        var firstOpen = span.IndexOf("${", StringComparison.Ordinal);
+        if (firstOpen < 0)
         {
-            if (input[i] == '$' && i + 1 < input.Length && input[i + 1] == '{')
+            return input;
+        }
+
+        StringBuilder? sb = null;
+        var pos = 0;
+        var openIdx = firstOpen;
+        var len = span.Length;
+
+        while (true)
+        {
+            var searchFrom = openIdx + 2;
+            var closeRel = searchFrom < len ? span[searchFrom..].IndexOf('}') : -1;
+            if (closeRel > 0)
             {
-                var closeIdx = input.IndexOf('}', i + 2);
-                if (closeIdx > i + 2)
+                var key = span.Slice(searchFrom, closeRel);
+                if (TryGetValue(key, out var rawValue) && rawValue is not null)
                 {
-                    var key = input[(i + 2)..closeIdx];
-                    if (TryGetValue(key, out var rawValue) && rawValue is not null)
+                    var endIdx = searchFrom + closeRel + 1;
+                    if (sb is null && openIdx == 0 && endIdx == len)
                     {
-                        sb.Append(rawValue);
-                        changed = true;
-                        i = closeIdx + 1;
-                        continue;
+                        return rawValue.IndexOf("${", StringComparison.Ordinal) >= 0
+                            ? SubstituteInternal(rawValue, depth + 1)
+                            : rawValue;
                     }
+
+                    if (sb is null)
+                    {
+                        sb = new StringBuilder(len + rawValue.Length);
+                        if (openIdx > 0)
+                        {
+                            sb.Append(span[..openIdx]);
+                        }
+                    }
+                    else if (openIdx > pos)
+                    {
+                        sb.Append(span.Slice(pos, openIdx - pos));
+                    }
+
+                    sb.Append(rawValue);
+                    pos = endIdx;
+                }
+                else
+                {
+                    sb?.Append(span.Slice(pos, searchFrom - pos));
+                    pos = searchFrom;
                 }
             }
+            else
+            {
+                sb?.Append(span.Slice(pos, searchFrom - pos));
+                pos = searchFrom;
+            }
 
-            sb.Append(input[i]);
-            i++;
+            if (pos >= len)
+            {
+                break;
+            }
+
+            var nextRel = span[pos..].IndexOf("${", StringComparison.Ordinal);
+            if (nextRel < 0)
+            {
+                sb?.Append(span[pos..]);
+                break;
+            }
+
+            openIdx = pos + nextRel;
+        }
+
+        if (sb is null)
+        {
+            return input;
         }
 
         var result = sb.ToString();
-        return changed && result.Contains("${", StringComparison.Ordinal)
+        return result.IndexOf("${", StringComparison.Ordinal) >= 0
             ? SubstituteInternal(result, depth + 1)
             : result;
     }
 
-    private static Dictionary<string, string> CopyDict(IReadOnlyDictionary<string, string>? source)
+    private static Dictionary<string, string>? CopyDictIfNonEmpty(IReadOnlyDictionary<string, string>? source)
     {
-        var dict = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (source is not null)
+        if (source is null || source.Count == 0)
         {
-            foreach (var kvp in source)
-            {
-                dict[kvp.Key] = kvp.Value;
-            }
+            return null;
+        }
+
+        var dict = new Dictionary<string, string>(source.Count, StringComparer.Ordinal);
+        foreach (var kvp in source)
+        {
+            dict[kvp.Key] = kvp.Value;
         }
 
         return dict;

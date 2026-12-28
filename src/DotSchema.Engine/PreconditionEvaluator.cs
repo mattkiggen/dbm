@@ -191,10 +191,29 @@ public sealed class PreconditionEvaluator
                 var id = Sub(csExec.Id, ctx);
                 var author = Sub(csExec.Author, ctx);
                 var file = Sub(csExec.ChangeLogFile, ctx);
-                var found = ctx.RanChangeSets.Any(r =>
-                    string.Equals(r.Id, id, StringComparison.Ordinal) &&
-                    string.Equals(r.Author, author, StringComparison.Ordinal) &&
-                    string.Equals(r.FileName, file, StringComparison.OrdinalIgnoreCase));
+                bool found;
+                if (ctx.RanChangeSetsByKey is not null)
+                {
+                    found = ctx.RanChangeSetsByKey.TryGetValue($"{file}::{id}::{author}", out var ran) &&
+                            string.Equals(ran.Id, id, StringComparison.Ordinal) &&
+                            string.Equals(ran.Author, author, StringComparison.Ordinal);
+                }
+                else
+                {
+                    found = false;
+                    for (var i = 0; i < ctx.RanChangeSets.Count; i++)
+                    {
+                        var r = ctx.RanChangeSets[i];
+                        if (string.Equals(r.Id, id, StringComparison.Ordinal) &&
+                            string.Equals(r.Author, author, StringComparison.Ordinal) &&
+                            string.Equals(r.FileName, file, StringComparison.OrdinalIgnoreCase))
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+
                 return found
                     ? new SingleResult(true, csExec.Name, null)
                     : new SingleResult(false, csExec.Name, $"ChangeSet '{file}::{id}::{author}' has not been executed.");

@@ -212,5 +212,17 @@ public sealed class SerializationAndModelsTests
         Assert.Equal(42L, qr.GetInt64(0, "id"));
         Assert.Equal("alice", qr.GetString(0, "name"));
         Assert.True(qr.GetBoolean(0, "active"));
+
+        // Wide result (>4 columns) uses lazy O(1) dictionary index and preserves equality
+        var cols = new[] { "C0", "C1", "C2", "C3", "C4", "c4", "NAME" };
+        var rows = new[] { new object?[] { 0, 1, 2, 3, "first", "second", "bob" } };
+        var wide1 = new QueryResult(cols, rows);
+        var wide2 = new QueryResult(cols, rows);
+        Assert.Equal(4, wide1.GetColumnIndex("c4")); // first-match wins
+        Assert.Equal("first", wide1.GetString(0, "C4"));
+        Assert.Equal("bob", wide1.GetString(0, "name"));
+        Assert.Equal(-1, wide1.GetColumnIndex("missing"));
+        Assert.Equal(wide1, wide2); // cached index map does not affect equality
+        Assert.Equal(wide1.GetHashCode(), wide2.GetHashCode());
     }
 }

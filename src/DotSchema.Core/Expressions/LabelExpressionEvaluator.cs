@@ -15,13 +15,12 @@ public static class LabelExpressionEvaluator
             return true;
         }
 
-        var labels = BooleanExpressionEvaluator.ParseTermList(changeSetLabels);
-        if (labels.Count == 0)
+        var labelSet = BooleanExpressionEvaluator.GetCachedTermSet(changeSetLabels);
+        if (labelSet is null)
         {
             return matchUnlabeled;
         }
 
-        var labelSet = new HashSet<string>(labels, StringComparer.OrdinalIgnoreCase);
         return BooleanExpressionEvaluator.Evaluate(runtimeLabelFilter, labelSet);
     }
 
@@ -35,14 +34,34 @@ public static class LabelExpressionEvaluator
             return true;
         }
 
-        var labelSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (changeSetLabels is not null)
+        if (changeSetLabels is null || changeSetLabels is IReadOnlyCollection<string> { Count: 0 })
         {
-            foreach (var item in changeSetLabels)
+            return matchUnlabeled;
+        }
+
+        if (changeSetLabels is IReadOnlyList<string> list && list.Count == 1)
+        {
+            return Matches(list[0], runtimeLabelFilter, matchUnlabeled);
+        }
+
+        var labelSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in changeSetLabels)
+        {
+            if (string.IsNullOrWhiteSpace(item))
             {
-                foreach (var part in BooleanExpressionEvaluator.ParseTermList(item))
+                continue;
+            }
+
+            if (item.IndexOf(',') < 0)
+            {
+                labelSet.Add(item.Trim());
+            }
+            else
+            {
+                var parts = BooleanExpressionEvaluator.ParseTermList(item);
+                for (var i = 0; i < parts.Count; i++)
                 {
-                    labelSet.Add(part);
+                    labelSet.Add(parts[i]);
                 }
             }
         }

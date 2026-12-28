@@ -101,6 +101,11 @@ public sealed class ChangeSetExecutor
             }
         }
 
+        if (first.Count == 0 && last.Count == 0)
+        {
+            return normal;
+        }
+
         var ordered = new List<ChangeSet>(first.Count + normal.Count + last.Count);
         ordered.AddRange(first);
         ordered.AddRange(normal);
@@ -144,6 +149,10 @@ public sealed class ChangeSetExecutor
         var skipped = new List<ChangeSetSummary>();
         var sqlBuilder = options.DryRunSql ? new StringBuilder() : null;
         var deploymentId = ChangeLogHistoryService.GenerateDeploymentId();
+        var runtimeContexts = string.IsNullOrWhiteSpace(config.Contexts)
+            ? null
+            : BooleanExpressionEvaluator.ParseTermList(config.Contexts);
+        var coalesceTx = !options.DryRunSql && dialect.SupportsSavepoints && dialect.SupportsDdlTransactions;
 
         LockService.LockScope? lockScope = null;
         if (!options.DryRunSql)
@@ -152,10 +161,45 @@ public sealed class ChangeSetExecutor
             lockScope = await _lockService.AcquireScopeAsync(connection, dialect, introspector, config, ct);
         }
 
+        IDatabaseTransaction? outerTx = null;
+        var outerTxPoisoned = false;
+        var savepointIndex = 0;
+
+        async Task FlushOuterTxAsync(CancellationToken flushCt)
+        {
+            if (outerTx is null)
+            {
+                return;
+            }
+
+            var txToClose = outerTx;
+            outerTx = null;
+            try
+            {
+                if (!outerTxPoisoned)
+                {
+                    await txToClose.CommitAsync(flushCt);
+                }
+                else
+                {
+                    await txToClose.RollbackAsync(CancellationToken.None);
+                }
+            }
+            catch
+            {
+                outerTxPoisoned = true;
+                throw;
+            }
+            finally
+            {
+                outerTxPoisoned = false;
+                await txToClose.DisposeAsync();
+            }
+        }
+
         try
         {
-            IReadOnlyList<RanChangeSet> ranList;
-            int nextOrder;
+            List<RanChangeSet> ranList;
             if (options.DryRunSql)
             {
                 var tableExists = await introspector.TableExistsAsync(
@@ -163,10 +207,16 @@ public sealed class ChangeSetExecutor
                     config.LiquibaseSchemaName ?? config.DefaultSchemaName,
                     config.ChangeLogTableName,
                     ct);
-                ranList = tableExists
-                    ? await _historyService.GetRanChangeSetsAsync(connection, dialect, config, ct: ct)
-                    : [];
-                nextOrder = ranList.Count == 0 ? 1 : ranList.Max(r => r.OrderExecuted) + 1;
+                if (tableExists)
+                {
+                    var fetched = await _historyService.GetRanChangeSetsAsync(connection, dialect, config, ct: ct);
+                    ranList = fetched is List<RanChangeSet> existingList ? existingList : [.. fetched];
+                }
+                else
+                {
+                    ranList = [];
+                }
+
                 WriteScriptHeader(sqlBuilder!, options.SyncOnly ? "Sync Change Log Script" : "Update Database Script", changeLog.FilePath, dialect.Name);
                 if (!tableExists)
                 {
@@ -185,15 +235,23 @@ public sealed class ChangeSetExecutor
             }
             else
             {
-                ranList = await _historyService.GetRanChangeSetsAsync(connection, dialect, config, ct: ct);
-                nextOrder = await _historyService.GetNextOrderExecutedAsync(connection, dialect, config, ct: ct);
+                var fetched = await _historyService.GetRanChangeSetsAsync(connection, dialect, config, ct: ct);
+                ranList = fetched is List<RanChangeSet> existingList ? existingList : [.. fetched];
             }
 
-            var ranByKey = new Dictionary<string, RanChangeSet>(StringComparer.OrdinalIgnoreCase);
-            foreach (var ran in ranList)
+            var maxOrder = 0;
+            var ranByKey = new Dictionary<string, RanChangeSet>(ranList.Count, StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < ranList.Count; i++)
             {
+                var ran = ranList[i];
                 ranByKey[ran.Key] = ran;
+                if (ran.OrderExecuted > maxOrder)
+                {
+                    maxOrder = ran.OrderExecuted;
+                }
             }
+
+            var nextOrder = maxOrder + 1;
 
             // Evaluate changelog-level preconditions
             if (changeLog.Preconditions is not null && changeLog.Preconditions.Preconditions.Count > 0)
@@ -206,6 +264,7 @@ public sealed class ChangeSetExecutor
                         Dialect = dialect,
                         Introspector = introspector,
                         RanChangeSets = ranList,
+                        RanChangeSetsByKey = ranByKey,
                         Config = config,
                         Properties = properties,
                         CustomExtensions = _customExtensions,
@@ -258,7 +317,19 @@ public sealed class ChangeSetExecutor
                     {
                         if (!options.DryRunSql)
                         {
-                            await _historyService.UpdateChecksumAsync(connection, dialect, config, existingRan, checksum, ct: ct);
+                            try
+                            {
+                                await _historyService.UpdateChecksumAsync(connection, dialect, config, existingRan, checksum, outerTx, ct);
+                            }
+                            catch
+                            {
+                                if (outerTx is not null)
+                                {
+                                    outerTxPoisoned = true;
+                                }
+
+                                throw;
+                            }
                         }
 
                         existingRan = existingRan with { Md5Sum = checksum };
@@ -304,6 +375,13 @@ public sealed class ChangeSetExecutor
 
                 if (!options.SyncOnly && cs.Preconditions is not null && cs.Preconditions.Preconditions.Count > 0)
                 {
+                    // Precondition evaluation queries the connection without a transaction argument;
+                    // flush any open coalesced transaction first so ADO.NET sees committed state.
+                    if (outerTx is not null)
+                    {
+                        await FlushOuterTxAsync(ct);
+                    }
+
                     var preOutcome = await _preconditionEvaluator.EvaluateAsync(
                         cs.Preconditions,
                         new PreconditionEvaluationContext
@@ -312,6 +390,7 @@ public sealed class ChangeSetExecutor
                             Dialect = dialect,
                             Introspector = introspector,
                             RanChangeSets = ranList,
+                            RanChangeSetsByKey = ranByKey,
                             Config = config,
                             Properties = properties,
                             CustomExtensions = _customExtensions,
@@ -357,7 +436,7 @@ public sealed class ChangeSetExecutor
 
                     if (!options.SyncOnly && execType != ExecType.MarkRan)
                     {
-                        var stmts = GenerateChangeSetStatements(cs, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, warnings, isDryRun: true);
+                        var stmts = GenerateChangeSetStatements(cs, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, warnings, isDryRun: true, runtimeContexts);
                         foreach (var stmt in stmts)
                         {
                             sqlBuilder.AppendLine(EnsureSemicolon(stmt.Sql));
@@ -371,6 +450,131 @@ public sealed class ChangeSetExecutor
                     sqlBuilder.AppendLine();
 
                     executed.Add(ToSummary(cs, checksum, execType));
+                }
+                else if (coalesceTx)
+                {
+                    if (!cs.RunInTransaction)
+                    {
+                        await FlushOuterTxAsync(ct);
+
+                        try
+                        {
+                            if (!options.SyncOnly && execType != ExecType.MarkRan)
+                            {
+                                await ExecuteChangeSetChangesAsync(
+                                    cs, connection, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, tx: null, warnings, runtimeContexts, ct);
+                            }
+
+                            await _historyService.RecordExecutedAsync(
+                                connection, dialect, config, cs, checksum, execType, order, deploymentId, hasRan, desc, tag, transaction: null, ct);
+
+                            RecordInMemory(ranByKey, ranList, cs, checksum, execType, order, desc, tag, deploymentId, executed, skipped);
+                        }
+                        catch (Exception ex)
+                        {
+                            HandleChangeSetException(cs, checksum, ex, warnings, skipped);
+                        }
+                    }
+                    else
+                    {
+                        var spName = $"dotschema_cs_{savepointIndex++}";
+                        var saveSql = dialect.GenerateSavepointSql(spName);
+                        var releaseSql = dialect.GenerateReleaseSavepointSql(spName);
+                        var rollbackSql = dialect.GenerateRollbackToSavepointSql(spName);
+                        var hasSaveSql = !string.IsNullOrWhiteSpace(saveSql);
+                        var hasReleaseSql = !string.IsNullOrWhiteSpace(releaseSql);
+                        var hasRollbackSql = !string.IsNullOrWhiteSpace(rollbackSql);
+                        var hasChanges = !options.SyncOnly && execType != ExecType.MarkRan;
+                        var hasLoadUpdate = hasChanges && ContainsLoadUpdateData(cs.Changes);
+                        var trackingStmt = hasRan
+                            ? _historyService.BuildUpdateReranSql(config, dialect, cs, checksum, execType, order, deploymentId, tag)
+                            : _historyService.BuildInsertSql(config, dialect, cs, checksum, execType, order, deploymentId, desc, tag);
+
+                        List<SqlStatement>? batched = null;
+                        if (!hasLoadUpdate)
+                        {
+                            var changeStmts = hasChanges
+                                ? GenerateChangeSetStatements(cs, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, warnings, isDryRun: false, runtimeContexts)
+                                : [];
+                            var capacity = changeStmts.Count + 1 + (hasSaveSql ? 1 : 0) + (hasReleaseSql ? 1 : 0);
+                            batched = new List<SqlStatement>(capacity);
+                            if (hasSaveSql)
+                            {
+                                batched.Add(new SqlStatement(saveSql));
+                            }
+
+                            batched.AddRange(changeStmts);
+                            batched.Add(trackingStmt);
+                            if (hasReleaseSql)
+                            {
+                                batched.Add(new SqlStatement(releaseSql));
+                            }
+                        }
+
+                        outerTx ??= await connection.BeginTransactionAsync(ct);
+
+                        var savepointRolledBack = false;
+                        try
+                        {
+                            if (batched is not null)
+                            {
+                                await connection.ExecuteBatchNonQueryAsync(batched, outerTx, ct);
+                            }
+                            else
+                            {
+                                if (hasSaveSql)
+                                {
+                                    await connection.ExecuteNonQueryAsync(saveSql, transaction: outerTx, ct: ct);
+                                }
+
+                                await ExecuteChangeSetChangesAsync(
+                                    cs, connection, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, outerTx, warnings, runtimeContexts, ct);
+
+                                await connection.ExecuteNonQueryAsync(trackingStmt.Sql, trackingStmt.Parameters, outerTx, ct);
+
+                                if (hasReleaseSql)
+                                {
+                                    await connection.ExecuteNonQueryAsync(releaseSql, transaction: outerTx, ct: ct);
+                                }
+                            }
+
+                            RecordInMemory(ranByKey, ranList, cs, checksum, execType, order, desc, tag, deploymentId, executed, skipped);
+                        }
+                        catch (Exception ex)
+                        {
+                            if (hasRollbackSql)
+                            {
+                                try
+                                {
+                                    await connection.ExecuteNonQueryAsync(rollbackSql, transaction: outerTx, ct: CancellationToken.None);
+                                    if (hasReleaseSql)
+                                    {
+                                        await connection.ExecuteNonQueryAsync(releaseSql, transaction: outerTx, ct: CancellationToken.None);
+                                    }
+
+                                    savepointRolledBack = true;
+                                }
+                                catch
+                                {
+                                    savepointRolledBack = false;
+                                }
+                            }
+
+                            if (!savepointRolledBack)
+                            {
+                                outerTxPoisoned = true;
+                                await FlushOuterTxAsync(CancellationToken.None);
+                            }
+                            else if (cs.FailOnError)
+                            {
+                                // Commit outer transaction so previously succeeded changesets stay durable
+                                // while the failed changeset was rolled back to its savepoint.
+                                await FlushOuterTxAsync(CancellationToken.None);
+                            }
+
+                            HandleChangeSetException(cs, checksum, ex, warnings, skipped);
+                        }
+                    }
                 }
                 else
                 {
@@ -386,7 +590,7 @@ public sealed class ChangeSetExecutor
                         if (!options.SyncOnly && execType != ExecType.MarkRan)
                         {
                             await ExecuteChangeSetChangesAsync(
-                                cs, connection, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, tx, warnings, ct);
+                                cs, connection, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, tx, warnings, runtimeContexts, ct);
                         }
 
                         await _historyService.RecordExecutedAsync(
@@ -397,34 +601,7 @@ public sealed class ChangeSetExecutor
                             await tx.CommitAsync(ct);
                         }
 
-                        var newRan = new RanChangeSet
-                        {
-                            Id = cs.Id,
-                            Author = cs.Author,
-                            FileName = cs.EffectiveFilePath,
-                            DateExecuted = DateTimeOffset.UtcNow,
-                            OrderExecuted = order,
-                            ExecType = execType,
-                            Md5Sum = checksum,
-                            Description = desc,
-                            Comments = cs.Comment,
-                            Tag = tag,
-                            LiquibaseVersion = ChangeLogHistoryService.LiquibaseVersion,
-                            Contexts = cs.Context,
-                            Labels = cs.Labels,
-                            DeploymentId = deploymentId
-                        };
-                        ranByKey[cs.Key] = newRan;
-                        ranList = [.. ranList, newRan];
-
-                        if (execType == ExecType.MarkRan)
-                        {
-                            skipped.Add(ToSummary(cs, checksum, execType, "Precondition failed - marked ran"));
-                        }
-                        else
-                        {
-                            executed.Add(ToSummary(cs, checksum, execType));
-                        }
+                        RecordInMemory(ranByKey, ranList, cs, checksum, execType, order, desc, tag, deploymentId, executed, skipped);
                     }
                     catch (Exception ex)
                     {
@@ -440,23 +617,7 @@ public sealed class ChangeSetExecutor
                             }
                         }
 
-                        if (!cs.FailOnError)
-                        {
-                            warnings.Add($"[{cs.Key}] Failed with failOnError=false: {ex.Message}");
-                            skipped.Add(ToSummary(cs, checksum, ExecType.Failed, ex.Message));
-                        }
-                        else if (ex is DotSchemaException)
-                        {
-                            throw;
-                        }
-                        else
-                        {
-                            throw new DatabaseExecutionException(
-                                $"Migration failed for changeset '{cs.Key}': {ex.Message}",
-                                failedSql: null,
-                                changeSetKey: cs.Key,
-                                innerException: ex);
-                        }
+                        HandleChangeSetException(cs, checksum, ex, warnings, skipped);
                     }
                     finally
                     {
@@ -473,6 +634,11 @@ public sealed class ChangeSetExecutor
                 }
             }
 
+            if (outerTx is not null)
+            {
+                await FlushOuterTxAsync(ct);
+            }
+
             if (sqlBuilder is not null)
             {
                 WriteLockRelease(sqlBuilder, config, dialect);
@@ -483,10 +649,104 @@ public sealed class ChangeSetExecutor
         }
         finally
         {
+            if (outerTx is not null)
+            {
+                try
+                {
+                    await FlushOuterTxAsync(CancellationToken.None);
+                }
+                catch
+                {
+                    // Preserve original exception if unwinding.
+                }
+            }
+
             if (lockScope is not null)
             {
                 await lockScope.DisposeAsync();
             }
+        }
+    }
+
+    private static bool ContainsLoadUpdateData(IReadOnlyList<ChangeBase> changes)
+    {
+        for (var i = 0; i < changes.Count; i++)
+        {
+            if (changes[i] is LoadUpdateDataChange)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void RecordInMemory(
+        Dictionary<string, RanChangeSet> ranByKey,
+        List<RanChangeSet> ranList,
+        ChangeSet cs,
+        string checksum,
+        ExecType execType,
+        int order,
+        string desc,
+        string? tag,
+        string deploymentId,
+        List<ChangeSetSummary> executed,
+        List<ChangeSetSummary> skipped)
+    {
+        var newRan = new RanChangeSet
+        {
+            Id = cs.Id,
+            Author = cs.Author,
+            FileName = cs.EffectiveFilePath,
+            DateExecuted = DateTimeOffset.UtcNow,
+            OrderExecuted = order,
+            ExecType = execType,
+            Md5Sum = checksum,
+            Description = desc,
+            Comments = cs.Comment,
+            Tag = tag,
+            LiquibaseVersion = ChangeLogHistoryService.LiquibaseVersion,
+            Contexts = cs.Context,
+            Labels = cs.Labels,
+            DeploymentId = deploymentId
+        };
+        ranByKey[cs.Key] = newRan;
+        ranList.Add(newRan);
+
+        if (execType == ExecType.MarkRan)
+        {
+            skipped.Add(ToSummary(cs, checksum, execType, "Precondition failed - marked ran"));
+        }
+        else
+        {
+            executed.Add(ToSummary(cs, checksum, execType));
+        }
+    }
+
+    private static void HandleChangeSetException(
+        ChangeSet cs,
+        string checksum,
+        Exception ex,
+        List<string> warnings,
+        List<ChangeSetSummary> skipped)
+    {
+        if (!cs.FailOnError)
+        {
+            warnings.Add($"[{cs.Key}] Failed with failOnError=false: {ex.Message}");
+            skipped.Add(ToSummary(cs, checksum, ExecType.Failed, ex.Message));
+        }
+        else if (ex is DotSchemaException)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw();
+        }
+        else
+        {
+            throw new DatabaseExecutionException(
+                $"Migration failed for changeset '{cs.Key}': {ex.Message}",
+                failedSql: null,
+                changeSetKey: cs.Key,
+                innerException: ex);
         }
     }
 
@@ -548,8 +808,13 @@ public sealed class ChangeSetExecutor
         ObjectQuotingStrategy quotingStrategy,
         List<string> warnings,
         bool isRollback,
-        bool isDryRun)
+        bool isDryRun,
+        IEnumerable<string>? preParsedContexts = null)
     {
+        var effectiveContexts = preParsedContexts ?? (string.IsNullOrWhiteSpace(config.Contexts)
+            ? null
+            : BooleanExpressionEvaluator.ParseTermList(config.Contexts));
+
         var context = new SqlGenerationContext
         {
             QuotingStrategy = quotingStrategy,
@@ -561,9 +826,7 @@ public sealed class ChangeSetExecutor
             // Engine applies modifySql once after generating statements (including sql/sqlFile/loadData/custom).
             // Leave null here so dialects do not double-apply prepend/append rules.
             ModifySqlRules = null,
-            RuntimeContexts = string.IsNullOrWhiteSpace(config.Contexts)
-                ? null
-                : BooleanExpressionEvaluator.ParseTermList(config.Contexts),
+            RuntimeContexts = effectiveContexts,
             RuntimeLabelFilter = config.LabelFilter,
             IsRollback = isRollback,
             CustomExtensions = _customExtensions
@@ -629,11 +892,11 @@ public sealed class ChangeSetExecutor
                 break;
 
             case LoadUpdateDataChange loadUpdate:
-                raw = GenerateLoadDataStatements(loadUpdate, changeSet, dialect, resourceAccessor, csvReader, config, quotingStrategy, isUpdate: true);
+                raw = GenerateLoadDataStatements(loadUpdate, changeSet, dialect, resourceAccessor, csvReader, config, quotingStrategy, isUpdate: true, allowMultiRowBatch: false);
                 break;
 
             case LoadDataChange loadData:
-                raw = GenerateLoadDataStatements(loadData, changeSet, dialect, resourceAccessor, csvReader, config, quotingStrategy, isUpdate: false);
+                raw = GenerateLoadDataStatements(loadData, changeSet, dialect, resourceAccessor, csvReader, config, quotingStrategy, isUpdate: false, allowMultiRowBatch: !isDryRun && modifyRules.Count == 0 && dialect.MaxBatchInsertRows > 1);
                 break;
 
             case CustomChange custom:
@@ -689,13 +952,24 @@ public sealed class ChangeSetExecutor
         IReadOnlyList<ModifySqlRule> modifyRules,
         ObjectQuotingStrategy quotingStrategy,
         List<string> warnings,
-        bool isDryRun)
+        bool isDryRun,
+        IEnumerable<string>? preParsedContexts)
     {
-        var all = new List<SqlStatement>();
-        foreach (var change in cs.Changes)
+        if (cs.Changes.Count == 1)
         {
-            all.AddRange(GenerateStatementsForChange(
-                change, cs, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, warnings, isRollback: false, isDryRun));
+            return GenerateStatementsForChange(
+                cs.Changes[0], cs, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, warnings, isRollback: false, isDryRun, preParsedContexts);
+        }
+
+        var all = new List<SqlStatement>(cs.Changes.Count);
+        for (var i = 0; i < cs.Changes.Count; i++)
+        {
+            var generated = GenerateStatementsForChange(
+                cs.Changes[i], cs, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, warnings, isRollback: false, isDryRun, preParsedContexts);
+            if (generated.Count > 0)
+            {
+                all.AddRange(generated);
+            }
         }
 
         return all;
@@ -713,24 +987,32 @@ public sealed class ChangeSetExecutor
         ObjectQuotingStrategy quotingStrategy,
         IDatabaseTransaction? tx,
         List<string> warnings,
+        IEnumerable<string>? preParsedContexts,
         CancellationToken ct)
     {
-        foreach (var change in cs.Changes)
+        for (var i = 0; i < cs.Changes.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
+            var change = cs.Changes[i];
 
             // Special runtime upsert handling for loadUpdateData so it works consistently across all dialects & fakes
             if (change is LoadUpdateDataChange loadUpdate)
             {
-                await ExecuteLoadUpdateDataAsync(loadUpdate, cs, connection, dialect, resourceAccessor, csvReader, config, modifyRules, quotingStrategy, tx, ct);
+                await ExecuteLoadUpdateDataAsync(loadUpdate, cs, connection, dialect, resourceAccessor, csvReader, config, modifyRules, quotingStrategy, tx, preParsedContexts, ct);
                 continue;
             }
 
             var stmts = GenerateStatementsForChange(
-                change, cs, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, warnings, isRollback: false, isDryRun: false);
+                change, cs, dialect, resourceAccessor, csvReader, config, properties, modifyRules, quotingStrategy, warnings, isRollback: false, isDryRun: false, preParsedContexts);
 
-            foreach (var stmt in stmts)
+            if (stmts.Count == 0)
             {
+                continue;
+            }
+
+            if (stmts.Count == 1)
+            {
+                var stmt = stmts[0];
                 try
                 {
                     await connection.ExecuteNonQueryAsync(stmt.Sql, stmt.Parameters, tx, ct);
@@ -744,7 +1026,97 @@ public sealed class ChangeSetExecutor
                         ex);
                 }
             }
+            else
+            {
+                try
+                {
+                    await connection.ExecuteBatchNonQueryAsync(stmts, tx, ct);
+                }
+                catch (Exception ex) when (ex is not DotSchemaException)
+                {
+                    throw new DatabaseExecutionException(
+                        $"SQL execution failed in changeset '{cs.Key}': {ex.Message}",
+                        null,
+                        cs.Key,
+                        ex);
+                }
+            }
         }
+    }
+
+    private readonly record struct CompiledCsvColumn(
+        int CsvIndex,
+        string ColumnName,
+        string QuotedColumnName,
+        LoadDataColumnType? ColumnType,
+        bool AllowUpdate,
+        bool IsPrimaryKey,
+        string? NullPlaceholder,
+        string? DefaultValue);
+
+    private static CompiledCsvColumn[] CompileCsvColumns(
+        IReadOnlyList<string> headers,
+        IReadOnlyList<LoadDataColumnConfig> configs,
+        IDatabaseDialect dialect,
+        ObjectQuotingStrategy quotingStrategy,
+        HashSet<string>? pkSet)
+    {
+        var compiled = new List<CompiledCsvColumn>(headers.Count);
+        for (var i = 0; i < headers.Count; i++)
+        {
+            var header = headers[i];
+            LoadDataColumnConfig? cfg = null;
+            for (var j = 0; j < configs.Count; j++)
+            {
+                var candidate = configs[j];
+                if ((candidate.Index.HasValue && candidate.Index.Value == i) ||
+                    (!string.IsNullOrWhiteSpace(candidate.Header) && string.Equals(candidate.Header, header, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrWhiteSpace(candidate.Name) && string.Equals(candidate.Name, header, StringComparison.OrdinalIgnoreCase)))
+                {
+                    cfg = candidate;
+                    break;
+                }
+            }
+
+            if (cfg?.Type == LoadDataColumnType.Skip)
+            {
+                continue;
+            }
+
+            var columnName = !string.IsNullOrWhiteSpace(cfg?.Name) ? cfg.Name : header;
+            var defaultValue = cfg is null
+                ? null
+                : cfg.DefaultValue ?? cfg.DefaultValueNumeric ?? cfg.DefaultValueDate ?? cfg.DefaultValueComputed
+                  ?? (cfg.DefaultValueBoolean.HasValue ? (cfg.DefaultValueBoolean.Value ? "true" : "false") : null);
+
+            compiled.Add(new CompiledCsvColumn(
+                CsvIndex: i,
+                ColumnName: columnName,
+                QuotedColumnName: dialect.QuoteIdentifier(columnName, quotingStrategy),
+                ColumnType: cfg?.Type,
+                AllowUpdate: cfg?.AllowUpdate ?? true,
+                IsPrimaryKey: pkSet is not null && pkSet.Contains(columnName),
+                NullPlaceholder: cfg?.NullPlaceholder,
+                DefaultValue: defaultValue));
+        }
+
+        return [.. compiled];
+    }
+
+    private static string? ExtractRawCell(IReadOnlyList<string?> row, in CompiledCsvColumn col)
+    {
+        var rawVal = col.CsvIndex < row.Count ? row[col.CsvIndex] : null;
+        if (col.NullPlaceholder is not null && string.Equals(rawVal, col.NullPlaceholder, StringComparison.Ordinal))
+        {
+            rawVal = null;
+        }
+
+        if (string.IsNullOrEmpty(rawVal) && col.DefaultValue is not null)
+        {
+            rawVal = col.DefaultValue;
+        }
+
+        return rawVal;
     }
 
     private static IReadOnlyList<SqlStatement> GenerateLoadDataStatements(
@@ -755,7 +1127,8 @@ public sealed class ChangeSetExecutor
         ICsvReader csvReader,
         DotSchemaConfiguration config,
         ObjectQuotingStrategy quotingStrategy,
-        bool isUpdate)
+        bool isUpdate,
+        bool allowMultiRowBatch)
     {
         var csvPath = ResolveAssetPath(resourceAccessor, changeSet, loadData.File, loadData.RelativeToChangelogFile);
         if (!resourceAccessor.Exists(csvPath))
@@ -779,49 +1152,152 @@ public sealed class ChangeSetExecutor
             loadData.TableName,
             quotingStrategy);
 
-        var statements = new List<SqlStatement>(csv.Rows.Count);
-        var pkCols = isUpdate && loadData is LoadUpdateDataChange lu
-            ? lu.PrimaryKey.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            : [];
-        var onlyUpdate = isUpdate && loadData is LoadUpdateDataChange luOnly && luOnly.OnlyUpdate;
-
-        foreach (var row in csv.Rows)
+        HashSet<string>? pkSet = null;
+        var onlyUpdate = false;
+        if (isUpdate && loadData is LoadUpdateDataChange lu)
         {
-            var mapped = MapCsvRow(csv.Headers, row, loadData.Columns);
-            if (mapped.Count == 0)
+            var pkCols = lu.PrimaryKey.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (pkCols.Length > 0)
             {
-                continue;
+                pkSet = new HashSet<string>(pkCols, StringComparer.OrdinalIgnoreCase);
             }
 
-            if (isUpdate && pkCols.Length > 0)
-            {
-                var pkSet = new HashSet<string>(pkCols, StringComparer.OrdinalIgnoreCase);
-                var setParts = mapped
-                    .Where(m => !pkSet.Contains(m.ColumnName) && m.AllowUpdate)
-                    .Select(m => $"{dialect.QuoteIdentifier(m.ColumnName, quotingStrategy)} = {FormatCoercedValue(dialect, m.Value, m.ColumnType)}")
-                    .ToList();
-                var whereParts = mapped
-                    .Where(m => pkSet.Contains(m.ColumnName))
-                    .Select(m => $"{dialect.QuoteIdentifier(m.ColumnName, quotingStrategy)} = {FormatCoercedValue(dialect, m.Value, m.ColumnType)}")
-                    .ToList();
+            onlyUpdate = lu.OnlyUpdate;
+        }
 
-                if (setParts.Count > 0 && whereParts.Count > 0)
+        var cols = CompileCsvColumns(csv.Headers, loadData.Columns, dialect, quotingStrategy, pkSet);
+        if (cols.Length == 0)
+        {
+            return [];
+        }
+
+        var insertColsSb = new StringBuilder();
+        for (var c = 0; c < cols.Length; c++)
+        {
+            if (c > 0)
+            {
+                insertColsSb.Append(", ");
+            }
+
+            insertColsSb.Append(cols[c].QuotedColumnName);
+        }
+
+        var insertPrefix = $"INSERT INTO {table} ({insertColsSb}) VALUES ";
+        var sb = new StringBuilder(256);
+
+        if (!isUpdate && allowMultiRowBatch && dialect.MaxBatchInsertRows > 1)
+        {
+            var chunkSize = Math.Min(dialect.MaxBatchInsertRows, Math.Max(1, 900 / cols.Length));
+            if (chunkSize > 1)
+            {
+                var batched = new List<SqlStatement>((csv.Rows.Count + chunkSize - 1) / chunkSize);
+                var rowIdx = 0;
+                while (rowIdx < csv.Rows.Count)
                 {
-                    statements.Add(new SqlStatement($"UPDATE {table} SET {string.Join(", ", setParts)} WHERE {string.Join(" AND ", whereParts)}"));
+                    var end = Math.Min(rowIdx + chunkSize, csv.Rows.Count);
+                    sb.Clear();
+                    sb.Append(insertPrefix);
+                    for (var r = rowIdx; r < end; r++)
+                    {
+                        if (r > rowIdx)
+                        {
+                            sb.Append(", ");
+                        }
+
+                        AppendRowTuple(sb, dialect, csv.Rows[r], cols);
+                    }
+
+                    batched.Add(new SqlStatement(sb.ToString()));
+                    rowIdx = end;
+                }
+
+                return batched;
+            }
+        }
+
+        var statements = new List<SqlStatement>(isUpdate && pkSet is not null && !onlyUpdate ? csv.Rows.Count * 2 : csv.Rows.Count);
+        var hasUpdateCols = false;
+        var hasPkCols = false;
+        if (isUpdate && pkSet is not null)
+        {
+            for (var c = 0; c < cols.Length; c++)
+            {
+                if (cols[c].IsPrimaryKey)
+                {
+                    hasPkCols = true;
+                }
+                else if (cols[c].AllowUpdate)
+                {
+                    hasUpdateCols = true;
+                }
+            }
+        }
+
+        for (var r = 0; r < csv.Rows.Count; r++)
+        {
+            var row = csv.Rows[r];
+            if (isUpdate && pkSet is not null)
+            {
+                if (hasUpdateCols && hasPkCols)
+                {
+                    sb.Clear();
+                    sb.Append("UPDATE ").Append(table).Append(" SET ");
+                    var firstSet = true;
+                    for (var c = 0; c < cols.Length; c++)
+                    {
+                        ref readonly var col = ref cols[c];
+                        if (col.IsPrimaryKey || !col.AllowUpdate)
+                        {
+                            continue;
+                        }
+
+                        if (!firstSet)
+                        {
+                            sb.Append(", ");
+                        }
+
+                        firstSet = false;
+                        sb.Append(col.QuotedColumnName).Append(" = ");
+                        AppendFormattedCell(sb, dialect, ExtractRawCell(row, col), col.ColumnType);
+                    }
+
+                    sb.Append(" WHERE ");
+                    var firstWhere = true;
+                    for (var c = 0; c < cols.Length; c++)
+                    {
+                        ref readonly var col = ref cols[c];
+                        if (!col.IsPrimaryKey)
+                        {
+                            continue;
+                        }
+
+                        if (!firstWhere)
+                        {
+                            sb.Append(" AND ");
+                        }
+
+                        firstWhere = false;
+                        sb.Append(col.QuotedColumnName).Append(" = ");
+                        AppendFormattedCell(sb, dialect, ExtractRawCell(row, col), col.ColumnType);
+                    }
+
+                    statements.Add(new SqlStatement(sb.ToString()));
                 }
 
                 if (!onlyUpdate)
                 {
-                    var colsSql = string.Join(", ", mapped.Select(m => dialect.QuoteIdentifier(m.ColumnName, quotingStrategy)));
-                    var valsSql = string.Join(", ", mapped.Select(m => FormatCoercedValue(dialect, m.Value, m.ColumnType)));
-                    statements.Add(new SqlStatement($"INSERT INTO {table} ({colsSql}) VALUES ({valsSql})"));
+                    sb.Clear();
+                    sb.Append(insertPrefix);
+                    AppendRowTuple(sb, dialect, row, cols);
+                    statements.Add(new SqlStatement(sb.ToString()));
                 }
             }
             else
             {
-                var colsSql = string.Join(", ", mapped.Select(m => dialect.QuoteIdentifier(m.ColumnName, quotingStrategy)));
-                var valsSql = string.Join(", ", mapped.Select(m => FormatCoercedValue(dialect, m.Value, m.ColumnType)));
-                statements.Add(new SqlStatement($"INSERT INTO {table} ({colsSql}) VALUES ({valsSql})"));
+                sb.Clear();
+                sb.Append(insertPrefix);
+                AppendRowTuple(sb, dialect, row, cols);
+                statements.Add(new SqlStatement(sb.ToString()));
             }
         }
 
@@ -839,6 +1315,7 @@ public sealed class ChangeSetExecutor
         IReadOnlyList<ModifySqlRule> modifyRules,
         ObjectQuotingStrategy quotingStrategy,
         IDatabaseTransaction? tx,
+        IEnumerable<string>? preParsedContexts,
         CancellationToken ct)
     {
         var csvPath = ResolveAssetPath(resourceAccessor, changeSet, loadUpdate.File, loadUpdate.RelativeToChangelogFile);
@@ -863,112 +1340,308 @@ public sealed class ChangeSetExecutor
             loadUpdate.TableName,
             quotingStrategy);
         var pkCols = loadUpdate.PrimaryKey.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var pkSet = new HashSet<string>(pkCols, StringComparer.OrdinalIgnoreCase);
-        var runtimeContexts = string.IsNullOrWhiteSpace(config.Contexts)
-            ? null
-            : BooleanExpressionEvaluator.ParseTermList(config.Contexts);
-
-        foreach (var row in csv.Rows)
+        var pkSet = pkCols.Length > 0 ? new HashSet<string>(pkCols, StringComparer.OrdinalIgnoreCase) : null;
+        var cols = CompileCsvColumns(csv.Headers, loadUpdate.Columns, dialect, quotingStrategy, pkSet);
+        if (cols.Length == 0)
         {
-            var mapped = MapCsvRow(csv.Headers, row, loadUpdate.Columns);
-            if (mapped.Count == 0)
+            return;
+        }
+
+        // Fast path: native single-statement upsert with prepared parameterized batch execution.
+        if (!loadUpdate.OnlyUpdate && modifyRules.Count == 0 && dialect.SupportsNativeUpsert && pkSet is not null)
+        {
+            var hasExpressionColumn = false;
+            var allQuoted = new string[cols.Length];
+            var pkQuoted = new List<string>(pkCols.Length);
+            var updateQuoted = new List<string>(cols.Length);
+            var placeholders = new string[cols.Length];
+
+            for (var c = 0; c < cols.Length; c++)
             {
-                continue;
+                ref readonly var col = ref cols[c];
+                if (col.ColumnType is LoadDataColumnType.Computed or LoadDataColumnType.Sequence)
+                {
+                    hasExpressionColumn = true;
+                    break;
+                }
+
+                allQuoted[c] = col.QuotedColumnName;
+                placeholders[c] = $"@p{c}";
+                if (col.IsPrimaryKey)
+                {
+                    pkQuoted.Add(col.QuotedColumnName);
+                }
+                else if (col.AllowUpdate)
+                {
+                    updateQuoted.Add(col.QuotedColumnName);
+                }
             }
 
-            var whereParts = mapped
-                .Where(m => pkSet.Contains(m.ColumnName))
-                .Select(m => $"{dialect.QuoteIdentifier(m.ColumnName, quotingStrategy)} = {FormatCoercedValue(dialect, m.Value, m.ColumnType)}")
-                .ToList();
-
-            var exists = false;
-            if (whereParts.Count > 0)
+            if (!hasExpressionColumn && pkQuoted.Count > 0)
             {
-                var countSql = $"SELECT COUNT(*) FROM {table} WHERE {string.Join(" AND ", whereParts)}";
-                var rawCount = await connection.ExecuteScalarAsync(countSql, transaction: tx, ct: ct);
+                var upsertSql = dialect.GenerateUpsertSql(table, allQuoted, pkQuoted, updateQuoted, placeholders);
+                if (!string.IsNullOrWhiteSpace(upsertSql))
+                {
+                    var paramSets = new List<IReadOnlyList<SqlParameterValue>>(csv.Rows.Count);
+                    for (var r = 0; r < csv.Rows.Count; r++)
+                    {
+                        var row = csv.Rows[r];
+                        var rowParams = new SqlParameterValue[cols.Length];
+                        for (var c = 0; c < cols.Length; c++)
+                        {
+                            ref readonly var col = ref cols[c];
+                            var rawVal = ExtractRawCell(row, col);
+                            rowParams[c] = new SqlParameterValue(placeholders[c], CoerceParameterValue(rawVal, col.ColumnType), col.ColumnType);
+                        }
+
+                        paramSets.Add(rowParams);
+                    }
+
+                    await connection.ExecuteParameterizedBatchAsync(upsertSql, paramSets, tx, ct);
+                    return;
+                }
+            }
+        }
+
+        // Fallback path for OnlyUpdate=true, modifySql rules, expression columns, or dialects without native upsert.
+        var runtimeContexts = preParsedContexts ?? (string.IsNullOrWhiteSpace(config.Contexts)
+            ? null
+            : BooleanExpressionEvaluator.ParseTermList(config.Contexts));
+
+        var hasPkCols = false;
+        var hasUpdateCols = false;
+        var insertColsSb = new StringBuilder();
+        for (var c = 0; c < cols.Length; c++)
+        {
+            if (c > 0)
+            {
+                insertColsSb.Append(", ");
+            }
+
+            insertColsSb.Append(cols[c].QuotedColumnName);
+            if (cols[c].IsPrimaryKey)
+            {
+                hasPkCols = true;
+            }
+            else if (cols[c].AllowUpdate)
+            {
+                hasUpdateCols = true;
+            }
+        }
+
+        var insertPrefix = $"INSERT INTO {table} ({insertColsSb}) VALUES ";
+        var whereSb = new StringBuilder(128);
+        var sqlSb = new StringBuilder(256);
+
+        for (var r = 0; r < csv.Rows.Count; r++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var row = csv.Rows[r];
+            var exists = false;
+            if (hasPkCols)
+            {
+                whereSb.Clear();
+                var firstWhere = true;
+                for (var c = 0; c < cols.Length; c++)
+                {
+                    ref readonly var col = ref cols[c];
+                    if (!col.IsPrimaryKey)
+                    {
+                        continue;
+                    }
+
+                    if (!firstWhere)
+                    {
+                        whereSb.Append(" AND ");
+                    }
+
+                    firstWhere = false;
+                    whereSb.Append(col.QuotedColumnName).Append(" = ");
+                    AppendFormattedCell(whereSb, dialect, ExtractRawCell(row, col), col.ColumnType);
+                }
+
+                sqlSb.Clear();
+                sqlSb.Append("SELECT COUNT(*) FROM ").Append(table).Append(" WHERE ").Append(whereSb);
+                var rawCount = await connection.ExecuteScalarAsync(sqlSb.ToString(), transaction: tx, ct: ct);
                 exists = Convert.ToInt64(rawCount ?? 0, CultureInfo.InvariantCulture) > 0;
             }
 
             string sql;
             if (exists)
             {
-                var setParts = mapped
-                    .Where(m => !pkSet.Contains(m.ColumnName) && m.AllowUpdate)
-                    .Select(m => $"{dialect.QuoteIdentifier(m.ColumnName, quotingStrategy)} = {FormatCoercedValue(dialect, m.Value, m.ColumnType)}")
-                    .ToList();
-                if (setParts.Count == 0)
+                if (!hasUpdateCols)
                 {
                     continue;
                 }
 
-                sql = $"UPDATE {table} SET {string.Join(", ", setParts)} WHERE {string.Join(" AND ", whereParts)}";
+                sqlSb.Clear();
+                sqlSb.Append("UPDATE ").Append(table).Append(" SET ");
+                var firstSet = true;
+                for (var c = 0; c < cols.Length; c++)
+                {
+                    ref readonly var col = ref cols[c];
+                    if (col.IsPrimaryKey || !col.AllowUpdate)
+                    {
+                        continue;
+                    }
+
+                    if (!firstSet)
+                    {
+                        sqlSb.Append(", ");
+                    }
+
+                    firstSet = false;
+                    sqlSb.Append(col.QuotedColumnName).Append(" = ");
+                    AppendFormattedCell(sqlSb, dialect, ExtractRawCell(row, col), col.ColumnType);
+                }
+
+                sqlSb.Append(" WHERE ").Append(whereSb);
+                sql = sqlSb.ToString();
             }
             else if (!loadUpdate.OnlyUpdate)
             {
-                var colsSql = string.Join(", ", mapped.Select(m => dialect.QuoteIdentifier(m.ColumnName, quotingStrategy)));
-                var valsSql = string.Join(", ", mapped.Select(m => FormatCoercedValue(dialect, m.Value, m.ColumnType)));
-                sql = $"INSERT INTO {table} ({colsSql}) VALUES ({valsSql})";
+                sqlSb.Clear();
+                sqlSb.Append(insertPrefix);
+                AppendRowTuple(sqlSb, dialect, row, cols);
+                sql = sqlSb.ToString();
             }
             else
             {
                 continue;
             }
 
-            sql = ModifySqlApplier.Apply(sql, modifyRules, dialect.Name, runtimeContexts, config.LabelFilter, isRollback: false);
+            if (modifyRules.Count > 0)
+            {
+                sql = ModifySqlApplier.Apply(sql, modifyRules, dialect.Name, runtimeContexts, config.LabelFilter, isRollback: false);
+            }
+
             await connection.ExecuteNonQueryAsync(sql, transaction: tx, ct: ct);
         }
     }
 
-    private sealed record MappedCsvCell(string ColumnName, object? Value, LoadDataColumnType? ColumnType, bool AllowUpdate);
-
-    private static List<MappedCsvCell> MapCsvRow(
-        IReadOnlyList<string> headers,
+    private static void AppendRowTuple(
+        StringBuilder sb,
+        IDatabaseDialect dialect,
         IReadOnlyList<string?> row,
-        IReadOnlyList<LoadDataColumnConfig> configs)
+        CompiledCsvColumn[] cols)
     {
-        var result = new List<MappedCsvCell>(headers.Count);
-
-        for (var i = 0; i < headers.Count; i++)
+        sb.Append('(');
+        for (var c = 0; c < cols.Length; c++)
         {
-            var header = headers[i];
-            var cfg = configs.FirstOrDefault(c =>
-                (c.Index.HasValue && c.Index.Value == i) ||
-                (!string.IsNullOrWhiteSpace(c.Header) && string.Equals(c.Header, header, StringComparison.OrdinalIgnoreCase)) ||
-                (!string.IsNullOrWhiteSpace(c.Name) && string.Equals(c.Name, header, StringComparison.OrdinalIgnoreCase)));
+            if (c > 0)
+            {
+                sb.Append(", ");
+            }
 
-            if (cfg?.Type == LoadDataColumnType.Skip)
+            ref readonly var col = ref cols[c];
+            AppendFormattedCell(sb, dialect, ExtractRawCell(row, col), col.ColumnType);
+        }
+
+        sb.Append(')');
+    }
+
+    private static void AppendFormattedCell(
+        StringBuilder sb,
+        IDatabaseDialect dialect,
+        string? raw,
+        LoadDataColumnType? type)
+    {
+        if (raw is null || raw.Equals("NULL", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.Append("NULL");
+            return;
+        }
+
+        if (type is LoadDataColumnType.Computed or LoadDataColumnType.Sequence)
+        {
+            sb.Append(raw);
+            return;
+        }
+
+        if (type == LoadDataColumnType.Numeric)
+        {
+            if (IsSimpleNumericLiteral(raw))
+            {
+                sb.Append(raw);
+            }
+            else if (decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out var num))
+            {
+                sb.Append(CultureInfo.InvariantCulture, $"{num}");
+            }
+            else
+            {
+                sb.Append(dialect.FormatLiteral(raw, type));
+            }
+
+            return;
+        }
+
+        if (type == LoadDataColumnType.Boolean)
+        {
+            var boolVal = raw.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+                          raw == "1" ||
+                          raw.Equals("yes", StringComparison.OrdinalIgnoreCase);
+            sb.Append(dialect.FormatLiteral(boolVal, type));
+            return;
+        }
+
+        if (type == LoadDataColumnType.Uuid && Guid.TryParse(raw, out var g))
+        {
+            sb.Append(dialect.FormatLiteral(g.ToString(), type));
+            return;
+        }
+
+        sb.Append(dialect.FormatLiteral(raw, type));
+    }
+
+    private static bool IsSimpleNumericLiteral(string value)
+    {
+        if (value.Length == 0)
+        {
+            return false;
+        }
+
+        var i = 0;
+        if (value[0] == '-')
+        {
+            if (value.Length == 1)
+            {
+                return false;
+            }
+
+            i = 1;
+        }
+
+        // Avoid leading-zero integer ambiguity (e.g. "007") while allowing "0" and "0.5".
+        if (value[i] == '0' && i + 1 < value.Length && value[i + 1] != '.')
+        {
+            return false;
+        }
+
+        var seenDot = false;
+        for (; i < value.Length; i++)
+        {
+            var ch = value[i];
+            if ((uint)(ch - '0') <= 9)
             {
                 continue;
             }
 
-            var columnName = !string.IsNullOrWhiteSpace(cfg?.Name) ? cfg.Name : header;
-            var rawVal = i < row.Count ? row[i] : null;
-            if (cfg?.NullPlaceholder is not null && string.Equals(rawVal, cfg.NullPlaceholder, StringComparison.Ordinal))
+            if (ch == '.' && !seenDot && i > 0 && i + 1 < value.Length)
             {
-                rawVal = null;
+                seenDot = true;
+                continue;
             }
 
-            if (string.IsNullOrEmpty(rawVal) && cfg is not null)
-            {
-                rawVal = cfg.DefaultValue ?? cfg.DefaultValueNumeric ?? cfg.DefaultValueDate ?? cfg.DefaultValueComputed
-                    ?? (cfg.DefaultValueBoolean.HasValue ? (cfg.DefaultValueBoolean.Value ? "true" : "false") : null);
-            }
-
-            var coerced = CoerceValue(rawVal, cfg?.Type);
-            result.Add(new MappedCsvCell(columnName, coerced, cfg?.Type, cfg?.AllowUpdate ?? true));
+            return false;
         }
 
-        return result;
+        return true;
     }
 
-    private static object? CoerceValue(string? raw, LoadDataColumnType? type)
+    private static object? CoerceParameterValue(string? raw, LoadDataColumnType? type)
     {
-        if (raw is null)
-        {
-            return null;
-        }
-
-        if (raw.Equals("NULL", StringComparison.OrdinalIgnoreCase))
+        if (raw is null || raw.Equals("NULL", StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
@@ -976,28 +1649,15 @@ public sealed class ChangeSetExecutor
         return type switch
         {
             LoadDataColumnType.Numeric =>
-                decimal.TryParse(raw, NumberStyles.Any, CultureInfo.InvariantCulture, out var num) ? num : raw,
+                long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l) ? l
+                : double.TryParse(raw, NumberStyles.Float | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var d) ? d
+                : raw,
             LoadDataColumnType.Boolean =>
                 raw.Equals("true", StringComparison.OrdinalIgnoreCase) || raw == "1" || raw.Equals("yes", StringComparison.OrdinalIgnoreCase),
             LoadDataColumnType.Uuid =>
                 Guid.TryParse(raw, out var g) ? g.ToString() : raw,
             _ => raw
         };
-    }
-
-    private static string FormatCoercedValue(IDatabaseDialect dialect, object? value, LoadDataColumnType? type)
-    {
-        if (value is null)
-        {
-            return "NULL";
-        }
-
-        if (type is LoadDataColumnType.Computed or LoadDataColumnType.Sequence)
-        {
-            return Convert.ToString(value, CultureInfo.InvariantCulture) ?? "NULL";
-        }
-
-        return dialect.FormatLiteral(value, type);
     }
 
     private static void ExecuteOsCommand(ExecuteCommandChange cmd, PropertySubstitutor properties, List<string> warnings)

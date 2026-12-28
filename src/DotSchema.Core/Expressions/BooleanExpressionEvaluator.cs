@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using DotSchema.Core.Exceptions;
 
 namespace DotSchema.Core.Expressions;
@@ -5,9 +6,16 @@ namespace DotSchema.Core.Expressions;
 /// <summary>
 /// Recursive-descent boolean expression evaluator supporting <c>AND</c>, <c>OR</c>,
 /// <c>NOT</c>, <c>!</c>, parentheses <c>( )</c>, and comma-separated <c>OR</c> lists.
+/// Caches parsed ASTs and term lists for zero-reparse repeated evaluations.
 /// </summary>
 public static class BooleanExpressionEvaluator
 {
+    private const int MaxCacheSize = 512;
+
+    private static readonly ConcurrentDictionary<string, ExprNode?> AstCache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, string[]> TermListCache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, HashSet<string>> TermSetCache = new(StringComparer.Ordinal);
+
     public static bool Evaluate(string expression, IReadOnlySet<string> activeTerms)
     {
         ArgumentNullException.ThrowIfNull(activeTerms);
@@ -16,20 +24,30 @@ public static class BooleanExpressionEvaluator
             return true;
         }
 
-        var tokens = Tokenize(expression);
-        if (tokens.Count == 0)
+        if (!AstCache.TryGetValue(expression, out var ast))
         {
-            return true;
+            var tokens = Tokenize(expression);
+            if (tokens.Count == 0)
+            {
+                ast = null;
+            }
+            else
+            {
+                var parser = new Parser(tokens);
+                ast = parser.ParseOr();
+                if (!parser.IsAtEnd)
+                {
+                    throw new ConfigurationException($"Unexpected token '{parser.Current.Value}' in boolean expression '{expression}'.");
+                }
+            }
+
+            if (AstCache.Count < MaxCacheSize)
+            {
+                AstCache.TryAdd(expression, ast);
+            }
         }
 
-        var parser = new Parser(tokens, activeTerms);
-        var result = parser.ParseOr();
-        if (!parser.IsAtEnd)
-        {
-            throw new ConfigurationException($"Unexpected token '{parser.Current.Value}' in boolean expression '{expression}'.");
-        }
-
-        return result;
+        return ast is null || ast.Evaluate(activeTerms);
     }
 
     public static IReadOnlyList<string> ParseTermList(string? commaSeparated)
@@ -39,16 +57,72 @@ public static class BooleanExpressionEvaluator
             return [];
         }
 
-        var list = new List<string>();
-        foreach (var part in commaSeparated.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        if (TermListCache.TryGetValue(commaSeparated, out var cached))
         {
-            if (part.Length > 0)
-            {
-                list.Add(part);
-            }
+            return cached;
         }
 
-        return list;
+        var parts = commaSeparated.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (TermListCache.Count < MaxCacheSize)
+        {
+            TermListCache.TryAdd(commaSeparated, parts);
+        }
+
+        return parts;
+    }
+
+    internal static HashSet<string>? GetCachedTermSet(string? commaSeparated)
+    {
+        if (string.IsNullOrWhiteSpace(commaSeparated))
+        {
+            return null;
+        }
+
+        if (TermSetCache.TryGetValue(commaSeparated, out var cached))
+        {
+            return cached.Count == 0 ? null : cached;
+        }
+
+        var parts = ParseTermList(commaSeparated);
+        var set = new HashSet<string>(parts.Count, StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < parts.Count; i++)
+        {
+            set.Add(parts[i]);
+        }
+
+        if (TermSetCache.Count < MaxCacheSize)
+        {
+            TermSetCache.TryAdd(commaSeparated, set);
+        }
+
+        return set.Count == 0 ? null : set;
+    }
+
+    private abstract class ExprNode
+    {
+        public abstract bool Evaluate(IReadOnlySet<string> activeTerms);
+    }
+
+    private sealed class TermNode(string term) : ExprNode
+    {
+        public override bool Evaluate(IReadOnlySet<string> activeTerms) => activeTerms.Contains(term);
+    }
+
+    private sealed class NotNode(ExprNode operand) : ExprNode
+    {
+        public override bool Evaluate(IReadOnlySet<string> activeTerms) => !operand.Evaluate(activeTerms);
+    }
+
+    private sealed class AndNode(ExprNode left, ExprNode right) : ExprNode
+    {
+        public override bool Evaluate(IReadOnlySet<string> activeTerms) =>
+            left.Evaluate(activeTerms) && right.Evaluate(activeTerms);
+    }
+
+    private sealed class OrNode(ExprNode left, ExprNode right) : ExprNode
+    {
+        public override bool Evaluate(IReadOnlySet<string> activeTerms) =>
+            left.Evaluate(activeTerms) || right.Evaluate(activeTerms);
     }
 
     private enum TokenKind
@@ -150,59 +224,51 @@ public static class BooleanExpressionEvaluator
         return tokens;
     }
 
-    private sealed class Parser
+    private sealed class Parser(List<Token> tokens)
     {
-        private readonly List<Token> _tokens;
-        private readonly IReadOnlySet<string> _activeTerms;
         private int _index;
 
-        public Parser(List<Token> tokens, IReadOnlySet<string> activeTerms)
-        {
-            _tokens = tokens;
-            _activeTerms = activeTerms;
-        }
+        public bool IsAtEnd => _index >= tokens.Count;
+        public Token Current => tokens[_index];
 
-        public bool IsAtEnd => _index >= _tokens.Count;
-        public Token Current => _tokens[_index];
-
-        public bool ParseOr()
+        public ExprNode ParseOr()
         {
             var left = ParseAnd();
             while (!IsAtEnd && (Current.Kind == TokenKind.Or || Current.Kind == TokenKind.Comma))
             {
                 _index++;
                 var right = ParseAnd();
-                left = left || right;
+                left = new OrNode(left, right);
             }
 
             return left;
         }
 
-        private bool ParseAnd()
+        private ExprNode ParseAnd()
         {
             var left = ParseNot();
             while (!IsAtEnd && Current.Kind == TokenKind.And)
             {
                 _index++;
                 var right = ParseNot();
-                left = left && right;
+                left = new AndNode(left, right);
             }
 
             return left;
         }
 
-        private bool ParseNot()
+        private ExprNode ParseNot()
         {
             if (!IsAtEnd && Current.Kind == TokenKind.Not)
             {
                 _index++;
-                return !ParseNot();
+                return new NotNode(ParseNot());
             }
 
             return ParsePrimary();
         }
 
-        private bool ParsePrimary()
+        private ExprNode ParsePrimary()
         {
             if (IsAtEnd)
             {
@@ -226,7 +292,7 @@ public static class BooleanExpressionEvaluator
             {
                 var term = Current.Value;
                 _index++;
-                return _activeTerms.Contains(term);
+                return new TermNode(term);
             }
 
             throw new ConfigurationException($"Unexpected token '{Current.Value}' in boolean expression.");

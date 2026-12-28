@@ -135,5 +135,28 @@ public sealed class ExpressionsTests
         child.SetChangeLogProperty("localOnly", "123");
         Assert.True(child.IsDefined("localOnly", "123"));
         Assert.False(sub.IsDefined("localOnly"));
+
+        // Sibling isolation & grandchild inheritance & overwrite semantics
+        var sibling = sub.CreateChildScope();
+        Assert.False(sibling.IsDefined("localOnly"));
+        Assert.Equal("cl", sibling.Substitute("${k4}"));
+
+        child.SetChangeLogProperty("k4", "shouldNotOverwrite", overwriteExisting: false);
+        Assert.Equal("cl", child.Substitute("${k4}"));
+        child.SetChangeLogProperty("k4", "overwritten", overwriteExisting: true);
+        Assert.Equal("overwritten", child.Substitute("${k4}"));
+        Assert.Equal("cl", sub.Substitute("${k4}"));
+
+        var grandchild = child.CreateChildScope();
+        Assert.Equal("overwritten", grandchild.Substitute("${k4}"));
+        Assert.Equal("123", grandchild.Substitute("${localOnly}"));
+        Assert.Equal("prefix_overwritten_suffix", grandchild.Substitute("${nested}"));
+
+        // Inner placeholder resolved even when outer placeholder is unknown
+        Assert.Equal("${foo_cl}", sub.Substitute("${foo_${k4}}"));
+        Assert.Equal("${foo_overwritten}", grandchild.Substitute("${foo_${k4}}"));
+        Assert.Equal("plain text", grandchild.Substitute("plain text"));
+        Assert.Equal("${missing}", grandchild.Substitute("${missing}"));
+        Assert.Equal("empty ${}", grandchild.Substitute("empty ${}"));
     }
 }

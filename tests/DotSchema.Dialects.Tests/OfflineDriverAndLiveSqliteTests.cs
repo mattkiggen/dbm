@@ -33,8 +33,10 @@ public sealed class OfflineDriverAndLiveSqliteTests
                 Assert.Equal(2, conn.EmittedSql.Count);
                 Assert.Contains("CREATE TABLE users", conn.EmittedSql[0]);
                 Assert.Contains("INSERT INTO DATABASECHANGELOG", conn.EmittedSql[1]);
-                Assert.True(File.Exists(tempCsv));
+                Assert.False(File.Exists(tempCsv));
             }
+
+            Assert.True(File.Exists(tempCsv));
 
             // Re-open from CSV and verify row persisted
             await using (var conn2 = new OfflineDatabaseConnection($"offline:postgresql?changeLogFile={tempCsv}&outputLiquibaseSql=all"))
@@ -197,6 +199,107 @@ public sealed class OfflineDriverAndLiveSqliteTests
         Assert.True(await introspector.ForeignKeyExistsAsync(conn, null, "orders", "fk_orders_user"));
         Assert.True(await introspector.PrimaryKeyExistsAsync(conn, null, "users"));
         Assert.False(await introspector.SequenceExistsAsync(conn, null, "any_seq"));
+    }
+
+    [Fact]
+    public async Task OfflineDriver_PersistsOnCommitAndDispose()
+    {
+        var tempCsv = Path.Combine(Path.GetTempPath(), $"dotschema_offline_commit_{Guid.NewGuid():N}.csv");
+        try
+        {
+            await using (var conn = new OfflineDatabaseConnection($"offline:oracle?changeLogFile={tempCsv}&outputLiquibaseSql=all"))
+            {
+                await conn.OpenAsync();
+                await using (var tx = await conn.BeginTransactionAsync())
+                {
+                    await conn.ExecuteBatchNonQueryAsync(
+                    [
+                        new SqlStatement("INSERT INTO DATABASECHANGELOG (ID, AUTHOR, FILENAME, ORDEREXECUTED, EXECTYPE, MD5SUM) VALUES ('001', 'dev', 'cl.xml', 1, 'EXECUTED', '9:a1')"),
+                        new SqlStatement("INSERT INTO DATABASECHANGELOG (ID, AUTHOR, FILENAME, ORDEREXECUTED, EXECTYPE, MD5SUM) VALUES ('002', 'dev', 'cl.xml', 2, 'EXECUTED', '9:a2')")
+                    ], tx);
+                    Assert.False(File.Exists(tempCsv));
+                    await tx.CommitAsync();
+                }
+
+                Assert.True(File.Exists(tempCsv));
+                await conn.ExecuteParameterizedBatchAsync(
+                    "INSERT INTO DATABASECHANGELOG (ID, AUTHOR, FILENAME, ORDEREXECUTED, EXECTYPE, MD5SUM) VALUES (@id, @author, @filename, @order, @exec, @md5)",
+                    [
+                        [new("id", "003"), new("author", "dev"), new("filename", "cl.xml"), new("order", 3), new("exec", "EXECUTED"), new("md5", "9:a3")],
+                        [new("id", "004"), new("author", "dev"), new("filename", "cl.xml"), new("order", 4), new("exec", "EXECUTED"), new("md5", "9:a4")]
+                    ]);
+            }
+
+            await using var reopened = new OfflineDatabaseConnection($"offline:oracle?changeLogFile={tempCsv}&outputLiquibaseSql=all");
+            await reopened.OpenAsync();
+            Assert.Equal(4L, await reopened.ExecuteScalarAsync("SELECT COUNT(*) FROM DATABASECHANGELOG"));
+            Assert.Equal(4, await reopened.ExecuteScalarAsync("SELECT MAX(ORDEREXECUTED) FROM DATABASECHANGELOG"));
+            var rows = await reopened.ExecuteQueryAsync("SELECT * FROM DATABASECHANGELOG");
+            Assert.Equal("001", rows.GetString(0, "ID"));
+            Assert.Equal("004", rows.GetString(3, "ID"));
+            Assert.Equal("9:a4", rows.GetString(3, "MD5SUM"));
+        }
+        finally
+        {
+            if (File.Exists(tempCsv))
+            {
+                File.Delete(tempCsv);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LiveSqlite_ParameterizedBatchAndFileWalMode()
+    {
+        var tempDb = Path.Combine(Path.GetTempPath(), $"dotschema_wal_{Guid.NewGuid():N}.db");
+        try
+        {
+            var services = DotSchemaDialectsFactory.Create();
+            var driver = services.DriverRegistry.GetDriver($"jdbc:sqlite:{tempDb}");
+            await using var conn = driver.CreateConnection($"jdbc:sqlite:{tempDb}");
+            await conn.OpenAsync();
+
+            var journalMode = Convert.ToString(await conn.ExecuteScalarAsync("PRAGMA journal_mode;"));
+            Assert.Equal("wal", journalMode, ignoreCase: true);
+
+            await conn.ExecuteBatchNonQueryAsync(
+            [
+                new SqlStatement("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"),
+                new SqlStatement("INSERT INTO items (id, name) VALUES (1, 'seed')")
+            ]);
+
+            await using (var tx = await conn.BeginTransactionAsync())
+            {
+                var upsertSql = services.DialectRegistry.GetByName("sqlite").GenerateUpsertSql(
+                    "items", ["id", "name"], ["id"], ["name"], ["@p0", "@p1"])!;
+                await conn.ExecuteParameterizedBatchAsync(
+                    upsertSql,
+                    [
+                        [new("p0", 1L), new("p1", "updated")],
+                        [new("p0", 2L), new("p1", "second")],
+                        [new("p0", 3L), new("p1", "third")]
+                    ],
+                    tx);
+                await tx.CommitAsync();
+            }
+
+            var result = await conn.ExecuteQueryAsync("SELECT id, name FROM items ORDER BY id");
+            Assert.Equal(3, result.Rows.Count);
+            Assert.Equal("updated", result.GetString(0, "name"));
+            Assert.Equal("second", result.GetString(1, "name"));
+            Assert.Equal("third", result.GetString(2, "name"));
+        }
+        finally
+        {
+            foreach (var suffix in new[] { "", "-wal", "-shm" })
+            {
+                var path = tempDb + suffix;
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+        }
     }
 
     [Fact]

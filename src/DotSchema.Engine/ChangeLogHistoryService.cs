@@ -82,36 +82,76 @@ public sealed class ChangeLogHistoryService
             $"ORDER BY {dialect.QuoteIdentifier("ORDEREXECUTED")} ASC, {dialect.QuoteIdentifier("DATEEXECUTED")} ASC";
 
         var result = await connection.ExecuteQueryAsync(sql, parameters: null, transaction, ct);
+        var idIdx = result.GetColumnIndex("ID");
+        var authorIdx = result.GetColumnIndex("AUTHOR");
+        var fileNameIdx = result.GetColumnIndex("FILENAME");
+        var dateIdx = result.GetColumnIndex("DATEEXECUTED");
+        var orderIdx = result.GetColumnIndex("ORDEREXECUTED");
+        var execTypeIdx = result.GetColumnIndex("EXECTYPE");
+        var md5Idx = result.GetColumnIndex("MD5SUM");
+        var descIdx = result.GetColumnIndex("DESCRIPTION");
+        var commentsIdx = result.GetColumnIndex("COMMENTS");
+        var tagIdx = result.GetColumnIndex("TAG");
+        var liquibaseIdx = result.GetColumnIndex("LIQUIBASE");
+        var contextsIdx = result.GetColumnIndex("CONTEXTS");
+        var labelsIdx = result.GetColumnIndex("LABELS");
+        var deploymentIdIdx = result.GetColumnIndex("DEPLOYMENT_ID");
+
         var list = new List<RanChangeSet>(result.Rows.Count);
         for (var i = 0; i < result.Rows.Count; i++)
         {
-            var id = result.GetString(i, "ID") ?? string.Empty;
-            var author = result.GetString(i, "AUTHOR") ?? string.Empty;
-            var fileName = result.GetString(i, "FILENAME") ?? string.Empty;
-            var dateExecuted = ParseDateTimeOffset(result.GetValue(i, "DATEEXECUTED"));
-            var orderExecuted = result.GetInt32(i, "ORDEREXECUTED");
-            var execType = ExecTypeExtensions.ParseExecType(result.GetString(i, "EXECTYPE"));
-
+            var row = result.Rows[i];
             list.Add(new RanChangeSet
             {
-                Id = id,
-                Author = author,
-                FileName = fileName,
-                DateExecuted = dateExecuted,
-                OrderExecuted = orderExecuted,
-                ExecType = execType,
-                Md5Sum = result.GetString(i, "MD5SUM"),
-                Description = result.GetString(i, "DESCRIPTION"),
-                Comments = result.GetString(i, "COMMENTS"),
-                Tag = result.GetString(i, "TAG"),
-                LiquibaseVersion = result.GetString(i, "LIQUIBASE"),
-                Contexts = result.GetString(i, "CONTEXTS"),
-                Labels = result.GetString(i, "LABELS"),
-                DeploymentId = result.GetString(i, "DEPLOYMENT_ID")
+                Id = GetStringAt(row, idIdx) ?? string.Empty,
+                Author = GetStringAt(row, authorIdx) ?? string.Empty,
+                FileName = GetStringAt(row, fileNameIdx) ?? string.Empty,
+                DateExecuted = ParseDateTimeOffset(GetValueAt(row, dateIdx)),
+                OrderExecuted = GetInt32At(row, orderIdx),
+                ExecType = ExecTypeExtensions.ParseExecType(GetStringAt(row, execTypeIdx)),
+                Md5Sum = GetStringAt(row, md5Idx),
+                Description = GetStringAt(row, descIdx),
+                Comments = GetStringAt(row, commentsIdx),
+                Tag = GetStringAt(row, tagIdx),
+                LiquibaseVersion = GetStringAt(row, liquibaseIdx),
+                Contexts = GetStringAt(row, contextsIdx),
+                Labels = GetStringAt(row, labelsIdx),
+                DeploymentId = GetStringAt(row, deploymentIdIdx)
             });
         }
 
         return list;
+    }
+
+    private static object? GetValueAt(IReadOnlyList<object?> row, int colIndex) =>
+        colIndex >= 0 && colIndex < row.Count ? row[colIndex] : null;
+
+    private static string? GetStringAt(IReadOnlyList<object?> row, int colIndex)
+    {
+        var value = GetValueAt(row, colIndex);
+        return value is null || value == DBNull.Value
+            ? null
+            : value as string ?? Convert.ToString(value, CultureInfo.InvariantCulture);
+    }
+
+    private static int GetInt32At(IReadOnlyList<object?> row, int colIndex)
+    {
+        var value = GetValueAt(row, colIndex);
+        if (value is null || value == DBNull.Value)
+        {
+            return 0;
+        }
+
+        return value switch
+        {
+            int i => i,
+            long l => (int)l,
+            short s => s,
+            byte b => b,
+            _ => int.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+                ? parsed
+                : 0
+        };
     }
 
     public async Task<int> GetNextOrderExecutedAsync(
@@ -411,15 +451,21 @@ public sealed class ChangeLogHistoryService
 
     public static string BuildDescription(ChangeSet changeSet)
     {
-        if (changeSet.Changes.Count == 0)
+        var count = changeSet.Changes.Count;
+        if (count == 0)
         {
             return "empty";
         }
 
-        var parts = new List<string>(changeSet.Changes.Count);
-        foreach (var change in changeSet.Changes)
+        if (count == 1)
         {
-            parts.Add(change.Description);
+            return changeSet.Changes[0].Description;
+        }
+
+        var parts = new string[count];
+        for (var i = 0; i < count; i++)
+        {
+            parts[i] = changeSet.Changes[i].Description;
         }
 
         return string.Join("; ", parts);

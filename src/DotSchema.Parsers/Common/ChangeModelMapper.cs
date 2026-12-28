@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using DotSchema.Core.Changes;
 using DotSchema.Core.Exceptions;
 using DotSchema.Core.Expressions;
@@ -8,6 +9,670 @@ namespace DotSchema.Parsers.Common;
 
 internal static class ChangeModelMapper
 {
+    private enum ChangeLogEntryKey
+    {
+        LogicalFilePath,
+        ObjectQuotingStrategy,
+        Context,
+        Labels,
+        Property,
+        Preconditions,
+        Include,
+        IncludeAll,
+        ModifySql,
+        ChangeSet
+    }
+
+    private enum ModifySqlKey
+    {
+        Skip,
+        Prepend,
+        Append,
+        Replace,
+        RegExpReplace
+    }
+
+    private static readonly FrozenDictionary<string, ChangeLogEntryKey> ChangeLogEntryKeys =
+        new Dictionary<string, ChangeLogEntryKey>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["logicalFilePath"] = ChangeLogEntryKey.LogicalFilePath,
+            ["objectQuotingStrategy"] = ChangeLogEntryKey.ObjectQuotingStrategy,
+            ["context"] = ChangeLogEntryKey.Context,
+            ["contextFilter"] = ChangeLogEntryKey.Context,
+            ["labels"] = ChangeLogEntryKey.Labels,
+            ["property"] = ChangeLogEntryKey.Property,
+            ["preconditions"] = ChangeLogEntryKey.Preconditions,
+            ["include"] = ChangeLogEntryKey.Include,
+            ["includeAll"] = ChangeLogEntryKey.IncludeAll,
+            ["modifySql"] = ChangeLogEntryKey.ModifySql,
+            ["changeSet"] = ChangeLogEntryKey.ChangeSet
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenDictionary<string, ModifySqlKey> ModifySqlKeys =
+        new Dictionary<string, ModifySqlKey>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["dbms"] = ModifySqlKey.Skip,
+            ["context"] = ModifySqlKey.Skip,
+            ["contextFilter"] = ModifySqlKey.Skip,
+            ["labels"] = ModifySqlKey.Skip,
+            ["applyToRollback"] = ModifySqlKey.Skip,
+            ["prepend"] = ModifySqlKey.Prepend,
+            ["append"] = ModifySqlKey.Append,
+            ["replace"] = ModifySqlKey.Replace,
+            ["regExpReplace"] = ModifySqlKey.RegExpReplace
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenDictionary<string, OnValidationFail> OnValidationFailMap =
+        new Dictionary<string, OnValidationFail>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["MARK_RAN"] = OnValidationFail.MarkRan,
+            ["MARKRAN"] = OnValidationFail.MarkRan,
+            ["HALT"] = OnValidationFail.Halt
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenDictionary<string, RunOrder> RunOrderMap =
+        new Dictionary<string, RunOrder>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["first"] = RunOrder.First,
+            ["last"] = RunOrder.Last,
+            ["default"] = RunOrder.Default
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenDictionary<string, ModifySqlMode> ModifySqlModeMap =
+        new Dictionary<string, ModifySqlMode>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["prepend"] = ModifySqlMode.Prepend,
+            ["append"] = ModifySqlMode.Append,
+            ["replace"] = ModifySqlMode.Replace,
+            ["regExpReplace"] = ModifySqlMode.RegExpReplace,
+            ["regexp_replace"] = ModifySqlMode.RegExpReplace
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenDictionary<string, LoadDataColumnType> LoadDataColumnTypeMap =
+        new Dictionary<string, LoadDataColumnType>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["NUMERIC"] = LoadDataColumnType.Numeric,
+            ["NUMBER"] = LoadDataColumnType.Numeric,
+            ["INT"] = LoadDataColumnType.Numeric,
+            ["INTEGER"] = LoadDataColumnType.Numeric,
+            ["BIGINT"] = LoadDataColumnType.Numeric,
+            ["DECIMAL"] = LoadDataColumnType.Numeric,
+            ["DOUBLE"] = LoadDataColumnType.Numeric,
+            ["FLOAT"] = LoadDataColumnType.Numeric,
+            ["DATE"] = LoadDataColumnType.Date,
+            ["DATETIME"] = LoadDataColumnType.Date,
+            ["TIMESTAMP"] = LoadDataColumnType.Date,
+            ["TIME"] = LoadDataColumnType.Date,
+            ["BOOLEAN"] = LoadDataColumnType.Boolean,
+            ["BOOL"] = LoadDataColumnType.Boolean,
+            ["COMPUTED"] = LoadDataColumnType.Computed,
+            ["SEQUENCE"] = LoadDataColumnType.Sequence,
+            ["BLOB"] = LoadDataColumnType.Blob,
+            ["CLOB"] = LoadDataColumnType.Clob,
+            ["UUID"] = LoadDataColumnType.Uuid,
+            ["SKIP"] = LoadDataColumnType.Skip,
+            ["STRING"] = LoadDataColumnType.String,
+            ["VARCHAR"] = LoadDataColumnType.String,
+            ["CHAR"] = LoadDataColumnType.String,
+            ["TEXT"] = LoadDataColumnType.String
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly FrozenDictionary<string, Func<string, StructuredNode, string?, PropertySubstitutor?, ChangeBase>> ChangeParsers =
+        new Dictionary<string, Func<string, StructuredNode, string?, PropertySubstitutor?, ChangeBase>>(StringComparer.OrdinalIgnoreCase)
+        {
+            // Table changes (4)
+            ["createTable"] = static (changeName, node, filePath, props) => new CreateTableChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                Tablespace = node.GetString("tablespace", props),
+                Remarks = node.GetString("remarks", props),
+                IfNotExists = node.GetBool("ifNotExists", props),
+                TableType = node.GetString("tableType", props),
+                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
+            },
+            ["dropTable"] = static (changeName, node, filePath, props) => new DropTableChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                CascadeConstraints = node.GetBool("cascadeConstraints", props)
+            },
+            ["renameTable"] = static (changeName, node, filePath, props) => new RenameTableChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                OldTableName = node.GetRequiredString("oldTableName", changeName, filePath, props),
+                NewTableName = node.GetRequiredString("newTableName", changeName, filePath, props)
+            },
+            ["setTableRemarks"] = static (changeName, node, filePath, props) => new SetTableRemarksChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                Remarks = node.GetString("remarks", props)
+            },
+
+            // Column changes (11)
+            ["addColumn"] = static (changeName, node, filePath, props) => new AddColumnChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
+            },
+            ["dropColumn"] = static (changeName, node, filePath, props) => new DropColumnChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnName = node.GetString("columnName", props),
+                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
+            },
+            ["renameColumn"] = static (changeName, node, filePath, props) => new RenameColumnChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                OldColumnName = node.GetRequiredString("oldColumnName", changeName, filePath, props),
+                NewColumnName = node.GetRequiredString("newColumnName", changeName, filePath, props),
+                ColumnDataType = node.GetString("columnDataType", props),
+                Remarks = node.GetString("remarks", props)
+            },
+            ["modifyDataType"] = static (changeName, node, filePath, props) => new ModifyDataTypeChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
+                NewDataType = node.GetRequiredString("newDataType", changeName, filePath, props)
+            },
+            ["addAutoIncrement"] = static (changeName, node, filePath, props) => new AddAutoIncrementChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
+                ColumnDataType = node.GetString("columnDataType", props),
+                StartWith = node.GetInt64("startWith", props),
+                IncrementBy = node.GetInt64("incrementBy", props),
+                GenerationType = node.GetString("generationType", props),
+                DefaultOnNull = node.GetBool("defaultOnNull", props)
+            },
+            ["addDefaultValue"] = static (changeName, node, filePath, props) => new AddDefaultValueChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
+                ColumnDataType = node.GetString("columnDataType", props),
+                DefaultValue = node.GetString("defaultValue", props),
+                DefaultValueNumeric = node.GetString("defaultValueNumeric", props),
+                DefaultValueBoolean = node.GetBool("defaultValueBoolean", props),
+                DefaultValueDate = node.GetString("defaultValueDate", props),
+                DefaultValueComputed = node.GetString("defaultValueComputed", props),
+                DefaultValueSequenceNext = node.GetString("defaultValueSequenceNext", props),
+                DefaultValueConstraintName = node.GetString("defaultValueConstraintName", props)
+            },
+            ["dropDefaultValue"] = static (changeName, node, filePath, props) => new DropDefaultValueChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
+                ColumnDataType = node.GetString("columnDataType", props)
+            },
+            ["addNotNullConstraint"] = static (changeName, node, filePath, props) => new AddNotNullConstraintChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
+                ColumnDataType = node.GetString("columnDataType", props),
+                DefaultNullValue = node.GetString("defaultNullValue", props),
+                ConstraintName = node.GetString("constraintName", props),
+                Validate = node.GetBool("validate", props)
+            },
+            ["dropNotNullConstraint"] = static (changeName, node, filePath, props) => new DropNotNullConstraintChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
+                ColumnDataType = node.GetString("columnDataType", props),
+                ConstraintName = node.GetString("constraintName", props)
+            },
+            ["setColumnRemarks"] = static (changeName, node, filePath, props) => new SetColumnRemarksChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
+                ColumnDataType = node.GetString("columnDataType", props),
+                Remarks = node.GetString("remarks", props)
+            },
+            ["mergeColumns"] = static (changeName, node, filePath, props) => new MergeColumnsChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                Column1Name = node.GetRequiredString("column1Name", changeName, filePath, props),
+                JoinString = node.GetString("joinString", props),
+                Column2Name = node.GetRequiredString("column2Name", changeName, filePath, props),
+                FinalColumnName = node.GetRequiredString("finalColumnName", changeName, filePath, props),
+                FinalColumnType = node.GetRequiredString("finalColumnType", changeName, filePath, props)
+            },
+
+            // Constraint changes (9)
+            ["addPrimaryKey"] = static (changeName, node, filePath, props) => new AddPrimaryKeyChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnNames = node.GetRequiredString("columnNames", changeName, filePath, props),
+                ConstraintName = node.GetString("constraintName", props),
+                Tablespace = node.GetString("tablespace", props),
+                Clustered = node.GetBool("clustered", props),
+                ForIndexName = node.GetString("forIndexName", props),
+                ForIndexSchemaName = node.GetString("forIndexSchemaName", props),
+                ForIndexCatalogName = node.GetString("forIndexCatalogName", props),
+                Validate = node.GetBool("validate", props)
+            },
+            ["dropPrimaryKey"] = static (changeName, node, filePath, props) => new DropPrimaryKeyChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ConstraintName = node.GetString("constraintName", props),
+                DropIndex = node.GetBool("dropIndex", props)
+            },
+            ["addForeignKeyConstraint"] = static (changeName, node, filePath, props) => new AddForeignKeyConstraintChange
+            {
+                BaseTableCatalogName = node.GetString("baseTableCatalogName", props),
+                BaseTableSchemaName = node.GetString("baseTableSchemaName", props),
+                BaseTableName = node.GetRequiredString("baseTableName", changeName, filePath, props),
+                BaseColumnNames = node.GetRequiredString("baseColumnNames", changeName, filePath, props),
+                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props),
+                ReferencedTableCatalogName = node.GetString("referencedTableCatalogName", props),
+                ReferencedTableSchemaName = node.GetString("referencedTableSchemaName", props),
+                ReferencedTableName = node.GetRequiredString("referencedTableName", changeName, filePath, props),
+                ReferencedColumnNames = node.GetRequiredString("referencedColumnNames", changeName, filePath, props),
+                Deferrable = node.GetBool("deferrable", props),
+                InitiallyDeferred = node.GetBool("initiallyDeferred", props),
+                OnDelete = node.GetString("onDelete", props),
+                OnUpdate = node.GetString("onUpdate", props),
+                Validate = node.GetBool("validate", props)
+            },
+            ["dropForeignKeyConstraint"] = static (changeName, node, filePath, props) => new DropForeignKeyConstraintChange
+            {
+                BaseTableCatalogName = node.GetString("baseTableCatalogName", props),
+                BaseTableSchemaName = node.GetString("baseTableSchemaName", props),
+                BaseTableName = node.GetRequiredString("baseTableName", changeName, filePath, props),
+                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props)
+            },
+            ["dropAllForeignKeyConstraints"] = static (changeName, node, filePath, props) => new DropAllForeignKeyConstraintsChange
+            {
+                BaseTableCatalogName = node.GetString("baseTableCatalogName", props),
+                BaseTableSchemaName = node.GetString("baseTableSchemaName", props),
+                BaseTableName = node.GetRequiredString("baseTableName", changeName, filePath, props)
+            },
+            ["addUniqueConstraint"] = static (changeName, node, filePath, props) => new AddUniqueConstraintChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ColumnNames = node.GetRequiredString("columnNames", changeName, filePath, props),
+                ConstraintName = node.GetString("constraintName", props),
+                Tablespace = node.GetString("tablespace", props),
+                Deferrable = node.GetBool("deferrable", props),
+                InitiallyDeferred = node.GetBool("initiallyDeferred", props),
+                Disabled = node.GetBool("disabled", props),
+                Clustered = node.GetBool("clustered", props),
+                ForIndexName = node.GetString("forIndexName", props),
+                ForIndexSchemaName = node.GetString("forIndexSchemaName", props),
+                ForIndexCatalogName = node.GetString("forIndexCatalogName", props),
+                Validate = node.GetBool("validate", props)
+            },
+            ["dropUniqueConstraint"] = static (changeName, node, filePath, props) => new DropUniqueConstraintChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props),
+                UniqueColumns = node.GetString("uniqueColumns", props)
+            },
+            ["addCheckConstraint"] = static (changeName, node, filePath, props) => new AddCheckConstraintChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props),
+                ConstraintBody = node.GetString("constraintBody", props) ?? node.GetString("text", props) ?? string.Empty,
+                Validate = node.GetBool("validate", props),
+                Disabled = node.GetBool("disabled", props)
+            },
+            ["dropCheckConstraint"] = static (changeName, node, filePath, props) => new DropCheckConstraintChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props)
+            },
+
+            // Index / View / Sequence changes (9)
+            ["createIndex"] = static (changeName, node, filePath, props) => new CreateIndexChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                IndexName = node.GetRequiredString("indexName", changeName, filePath, props),
+                Tablespace = node.GetString("tablespace", props),
+                Unique = node.GetBool("unique", props),
+                Clustered = node.GetBool("clustered", props),
+                AssociatedWith = node.GetString("associatedWith", props),
+                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
+            },
+            ["dropIndex"] = static (changeName, node, filePath, props) => new DropIndexChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetString("tableName", props),
+                IndexName = node.GetRequiredString("indexName", changeName, filePath, props),
+                AssociatedWith = node.GetString("associatedWith", props)
+            },
+            ["createView"] = static (changeName, node, filePath, props) => new CreateViewChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                ViewName = node.GetRequiredString("viewName", changeName, filePath, props),
+                SelectQuery = node.GetString("selectQuery", props) ?? node.GetString("text", props),
+                ReplaceIfExists = node.GetBool("replaceIfExists", props),
+                FullDefinition = node.GetBool("fullDefinition", props),
+                Path = node.GetString("path", props),
+                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
+                Encoding = node.GetString("encoding", props),
+                Remarks = node.GetString("remarks", props)
+            },
+            ["dropView"] = static (changeName, node, filePath, props) => new DropViewChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                ViewName = node.GetRequiredString("viewName", changeName, filePath, props),
+                IfExists = node.GetBool("ifExists", props)
+            },
+            ["renameView"] = static (changeName, node, filePath, props) => new RenameViewChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                OldViewName = node.GetRequiredString("oldViewName", changeName, filePath, props),
+                NewViewName = node.GetRequiredString("newViewName", changeName, filePath, props)
+            },
+            ["createSequence"] = static (changeName, node, filePath, props) => new CreateSequenceChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                SequenceName = node.GetRequiredString("sequenceName", changeName, filePath, props),
+                StartValue = node.GetInt64("startValue", props),
+                IncrementBy = node.GetInt64("incrementBy", props),
+                MinValue = node.GetInt64("minValue", props),
+                MaxValue = node.GetInt64("maxValue", props),
+                Ordered = node.GetBool("ordered", props),
+                Cycle = node.GetBool("cycle", props),
+                CacheSize = node.GetInt64("cacheSize", props),
+                DataType = node.GetString("dataType", props)
+            },
+            ["dropSequence"] = static (changeName, node, filePath, props) => new DropSequenceChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                SequenceName = node.GetRequiredString("sequenceName", changeName, filePath, props)
+            },
+            ["alterSequence"] = static (changeName, node, filePath, props) => new AlterSequenceChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                SequenceName = node.GetRequiredString("sequenceName", changeName, filePath, props),
+                IncrementBy = node.GetInt64("incrementBy", props),
+                MinValue = node.GetInt64("minValue", props),
+                MaxValue = node.GetInt64("maxValue", props),
+                Ordered = node.GetBool("ordered", props),
+                Cycle = node.GetBool("cycle", props),
+                CacheSize = node.GetInt64("cacheSize", props),
+                RestartWith = node.GetInt64("restartWith", props)
+            },
+            ["renameSequence"] = static (changeName, node, filePath, props) => new RenameSequenceChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                OldSequenceName = node.GetRequiredString("oldSequenceName", changeName, filePath, props),
+                NewSequenceName = node.GetRequiredString("newSequenceName", changeName, filePath, props)
+            },
+
+            // Stored logic changes (10)
+            ["createProcedure"] = static (changeName, node, filePath, props) => new CreateProcedureChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                ProcedureName = node.GetString("procedureName", props),
+                ProcedureText = node.GetString("procedureText", props) ?? node.GetString("text", props),
+                Path = node.GetString("path", props),
+                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
+                Encoding = node.GetString("encoding", props),
+                Dbms = node.GetString("dbms", props),
+                Comments = node.GetString("comments", props),
+                ReplaceIfExists = node.GetBool("replaceIfExists", props)
+            },
+            ["dropProcedure"] = static (changeName, node, filePath, props) => new DropProcedureChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                ProcedureName = node.GetRequiredString("procedureName", changeName, filePath, props)
+            },
+            ["createTrigger"] = static (changeName, node, filePath, props) => new CreateTriggerChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TriggerName = node.GetRequiredString("triggerName", changeName, filePath, props),
+                TableName = node.GetString("tableName", props),
+                TriggerBody = node.GetString("triggerBody", props) ?? node.GetString("text", props),
+                Path = node.GetString("path", props),
+                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
+                Encoding = node.GetString("encoding", props),
+                Dbms = node.GetString("dbms", props),
+                ReplaceIfExists = node.GetBool("replaceIfExists", props),
+                Disabled = node.GetBool("disabled", props)
+            },
+            ["dropTrigger"] = static (changeName, node, filePath, props) => new DropTriggerChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TriggerName = node.GetRequiredString("triggerName", changeName, filePath, props),
+                TableName = node.GetString("tableName", props)
+            },
+            ["createFunction"] = static (changeName, node, filePath, props) => new CreateFunctionChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                FunctionName = node.GetRequiredString("functionName", changeName, filePath, props),
+                FunctionBody = node.GetString("functionBody", props) ?? node.GetString("text", props),
+                Path = node.GetString("path", props),
+                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
+                Encoding = node.GetString("encoding", props),
+                Dbms = node.GetString("dbms", props),
+                ReplaceIfExists = node.GetBool("replaceIfExists", props)
+            },
+            ["dropFunction"] = static (changeName, node, filePath, props) => new DropFunctionChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                FunctionName = node.GetRequiredString("functionName", changeName, filePath, props)
+            },
+            ["createPackage"] = static (changeName, node, filePath, props) => new CreatePackageChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                PackageName = node.GetRequiredString("packageName", changeName, filePath, props),
+                PackageText = node.GetString("packageText", props) ?? node.GetString("text", props),
+                Path = node.GetString("path", props),
+                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
+                Encoding = node.GetString("encoding", props),
+                Dbms = node.GetString("dbms", props),
+                ReplaceIfExists = node.GetBool("replaceIfExists", props)
+            },
+            ["createPackageBody"] = static (changeName, node, filePath, props) => new CreatePackageBodyChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                PackageName = node.GetRequiredString("packageName", changeName, filePath, props),
+                PackageBodyText = node.GetString("packageBodyText", props) ?? node.GetString("text", props),
+                Path = node.GetString("path", props),
+                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
+                Encoding = node.GetString("encoding", props),
+                Dbms = node.GetString("dbms", props),
+                ReplaceIfExists = node.GetBool("replaceIfExists", props)
+            },
+            ["dropPackage"] = static (changeName, node, filePath, props) => new DropPackageChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                PackageName = node.GetRequiredString("packageName", changeName, filePath, props)
+            },
+            ["dropPackageBody"] = static (changeName, node, filePath, props) => new DropPackageBodyChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                PackageName = node.GetRequiredString("packageName", changeName, filePath, props)
+            },
+
+            // Data and misc changes (14)
+            ["insert"] = static (changeName, node, filePath, props) => new InsertChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                Dbms = node.GetString("dbms", props),
+                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
+            },
+            ["update"] = static (changeName, node, filePath, props) => new UpdateChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                Where = node.GetString("where", props),
+                Columns = ParseColumns(node.GetProperty("columns"), filePath, props),
+                WhereParams = ParseWhereParams(node.GetProperty("whereParams"), filePath, props)
+            },
+            ["delete"] = static (changeName, node, filePath, props) => new DeleteChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                Where = node.GetString("where", props),
+                WhereParams = ParseWhereParams(node.GetProperty("whereParams"), filePath, props)
+            },
+            ["loadData"] = static (changeName, node, filePath, props) => new LoadDataChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                File = node.GetRequiredString("file", changeName, filePath, props),
+                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", false, props),
+                Encoding = node.GetString("encoding", props),
+                Separator = node.GetString("separator", props) ?? ",",
+                QuoteChar = node.GetString("quoteChar", props) ?? "\"",
+                CommentLineStartsWith = node.GetProperty("commentLineStartsWith") is not null
+                    ? node.GetString("commentLineStartsWith", props)
+                    : "#",
+                UsePreparedStatements = node.GetBool("usePreparedStatements", props),
+                Columns = ParseLoadDataColumns(node.GetProperty("columns"), props)
+            },
+            ["loadUpdateData"] = static (changeName, node, filePath, props) => new LoadUpdateDataChange
+            {
+                CatalogName = node.GetString("catalogName", props),
+                SchemaName = node.GetString("schemaName", props),
+                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
+                File = node.GetRequiredString("file", changeName, filePath, props),
+                PrimaryKey = node.GetRequiredString("primaryKey", changeName, filePath, props),
+                OnlyUpdate = node.GetBool("onlyUpdate", false, props),
+                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", false, props),
+                Encoding = node.GetString("encoding", props),
+                Separator = node.GetString("separator", props) ?? ",",
+                QuoteChar = node.GetString("quoteChar", props) ?? "\"",
+                CommentLineStartsWith = node.GetProperty("commentLineStartsWith") is not null
+                    ? node.GetString("commentLineStartsWith", props)
+                    : "#",
+                UsePreparedStatements = node.GetBool("usePreparedStatements", props),
+                Columns = ParseLoadDataColumns(node.GetProperty("columns"), props)
+            },
+            ["sql"] = static (_, node, _, props) => new SqlChange
+            {
+                Sql = node.Kind == StructuredNodeKind.Scalar
+                    ? (node.AsString(props) ?? string.Empty)
+                    : (node.GetString("sql", props) ?? node.GetString("text", props) ?? string.Empty),
+                Dbms = node.GetString("dbms", props),
+                SplitStatements = node.GetBool("splitStatements", true, props),
+                StripComments = node.GetBool("stripComments", false, props),
+                EndDelimiter = node.GetString("endDelimiter", props),
+                Comment = node.GetString("comment", props)
+            },
+            ["sqlFile"] = static (changeName, node, filePath, props) => new SqlFileChange
+            {
+                Path = node.GetRequiredString("path", changeName, filePath, props),
+                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", false, props),
+                Encoding = node.GetString("encoding", props),
+                Dbms = node.GetString("dbms", props),
+                SplitStatements = node.GetBool("splitStatements", true, props),
+                StripComments = node.GetBool("stripComments", false, props),
+                EndDelimiter = node.GetString("endDelimiter", props)
+            },
+            ["empty"] = static (_, _, _, _) => new EmptyChange(),
+            ["stop"] = static (_, node, _, props) => new StopChange
+            {
+                Message = node.Kind == StructuredNodeKind.Scalar
+                    ? node.AsString(props)
+                    : (node.GetString("message", props) ?? node.GetString("text", props))
+            },
+            ["output"] = static (_, node, _, props) => new OutputChange
+            {
+                Message = node.Kind == StructuredNodeKind.Scalar
+                    ? (node.AsString(props) ?? string.Empty)
+                    : (node.GetString("message", props) ?? node.GetString("text", props) ?? string.Empty),
+                Target = node.GetString("target", props)
+            },
+            ["tagDatabase"] = static (changeName, node, filePath, props) => new TagDatabaseChange
+            {
+                Tag = node.Kind == StructuredNodeKind.Scalar
+                    ? (node.AsString(props) ?? string.Empty)
+                    : node.GetRequiredString("tag", changeName, filePath, props)
+            },
+            ["executeCommand"] = static (changeName, node, filePath, props) => new ExecuteCommandChange
+            {
+                Executable = node.GetRequiredString("executable", changeName, filePath, props),
+                Os = node.GetString("os", props),
+                Timeout = node.GetString("timeout", props),
+                Args = ParseArgs(node.GetProperty("args"), props)
+            },
+            ["customChange"] = static (changeName, node, filePath, props) => new CustomChange
+            {
+                ClassName = node.GetRequiredString("className", changeName, filePath, props) ?? string.Empty,
+                Params = PreconditionModelCodec.ParseParams(node.GetProperty("params"), props)
+            },
+            ["addLookupTable"] = static (changeName, node, filePath, props) => new AddLookupTableChange
+            {
+                ExistingTableCatalogName = node.GetString("existingTableCatalogName", props),
+                ExistingTableSchemaName = node.GetString("existingTableSchemaName", props),
+                ExistingTableName = node.GetRequiredString("existingTableName", changeName, filePath, props),
+                ExistingColumnName = node.GetRequiredString("existingColumnName", changeName, filePath, props),
+                NewTableCatalogName = node.GetString("newTableCatalogName", props),
+                NewTableSchemaName = node.GetString("newTableSchemaName", props),
+                NewTableName = node.GetRequiredString("newTableName", changeName, filePath, props),
+                NewColumnName = node.GetRequiredString("newColumnName", changeName, filePath, props),
+                NewColumnDataType = node.GetString("newColumnDataType", props),
+                ConstraintName = node.GetString("constraintName", props)
+            }
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
     public static DatabaseChangeLog ParseChangeLog(StructuredNode root, string filePath, PropertySubstitutor? props)
     {
         var entriesNode = root.GetProperty("databaseChangeLog");
@@ -21,55 +686,64 @@ internal static class ChangeModelMapper
         string? context = null;
         string? labels = null;
         PreconditionSet? preconditions = null;
-        var properties = new List<PropertyDefinition>();
-        var changeSets = new List<ChangeSet>();
-        var includes = new List<IncludeDirective>();
-        var includeAlls = new List<IncludeAllDirective>();
-        var modifySqlRules = new List<ModifySqlRule>();
+        List<PropertyDefinition>? properties = null;
+        var items = entriesNode.Items;
+        var changeSets = new List<ChangeSet>(items.Count);
+        List<IncludeDirective>? includes = null;
+        List<IncludeAllDirective>? includeAlls = null;
+        List<ModifySqlRule>? modifySqlRules = null;
 
-        foreach (var entry in entriesNode.Items)
+        var count = items.Count;
+        for (var i = 0; i < count; i++)
         {
+            var entry = items[i];
             if (entry.Kind != StructuredNodeKind.Object || entry.Properties is null)
             {
                 continue;
             }
 
-            foreach (var kvp in entry.Properties)
+            var entryProps = entry.Properties;
+            var propCount = entryProps.Count;
+            for (var j = 0; j < propCount; j++)
             {
-                switch (kvp.Key.ToLowerInvariant())
+                var kvp = entryProps[j];
+                if (!ChangeLogEntryKeys.TryGetValue(kvp.Key, out var key))
                 {
-                    case "logicalfilepath":
+                    throw new ChangeLogParseException($"Unknown databaseChangeLog entry '{kvp.Key}'.", filePath, entry.LineNumber > 0 ? entry.LineNumber : null);
+                }
+
+                switch (key)
+                {
+                    case ChangeLogEntryKey.LogicalFilePath:
                         logicalFilePath = kvp.Value.AsString(props);
                         break;
-                    case "objectquotingstrategy":
+                    case ChangeLogEntryKey.ObjectQuotingStrategy:
                         quotingStrategy = ExecTypeExtensions.ParseObjectQuotingStrategy(kvp.Value.AsString(props));
                         break;
-                    case "context" or "contextfilter":
+                    case ChangeLogEntryKey.Context:
                         context = kvp.Value.AsString(props);
                         break;
-                    case "labels":
+                    case ChangeLogEntryKey.Labels:
                         labels = kvp.Value.AsString(props);
                         break;
-                    case "property":
-                        properties.Add(ParseProperty(kvp.Value, props));
+                    case ChangeLogEntryKey.Property:
+                        (properties ??= []).Add(ParseProperty(kvp.Value, props));
                         break;
-                    case "preconditions":
+                    case ChangeLogEntryKey.Preconditions:
                         preconditions = PreconditionModelCodec.ParseSet(kvp.Value, filePath, props);
                         break;
-                    case "include":
-                        includes.Add(ParseInclude(kvp.Value, filePath, props));
+                    case ChangeLogEntryKey.Include:
+                        (includes ??= []).Add(ParseInclude(kvp.Value, filePath, props));
                         break;
-                    case "includeall":
-                        includeAlls.Add(ParseIncludeAll(kvp.Value, filePath, props));
+                    case ChangeLogEntryKey.IncludeAll:
+                        (includeAlls ??= []).Add(ParseIncludeAll(kvp.Value, filePath, props));
                         break;
-                    case "modifysql":
-                        modifySqlRules.AddRange(ParseModifySqlRules(kvp.Value, filePath, props));
+                    case ChangeLogEntryKey.ModifySql:
+                        (modifySqlRules ??= []).AddRange(ParseModifySqlRules(kvp.Value, filePath, props));
                         break;
-                    case "changeset":
+                    case ChangeLogEntryKey.ChangeSet:
                         changeSets.Add(ParseChangeSet(kvp.Value, filePath, logicalFilePath, props));
                         break;
-                    default:
-                        throw new ChangeLogParseException($"Unknown databaseChangeLog entry '{kvp.Key}'.", filePath, entry.LineNumber > 0 ? entry.LineNumber : null);
                 }
             }
         }
@@ -82,12 +756,12 @@ internal static class ChangeModelMapper
             ObjectQuotingStrategy = quotingStrategy,
             Context = context,
             Labels = labels,
-            Properties = properties,
+            Properties = properties ?? (IReadOnlyList<PropertyDefinition>)[],
             Preconditions = preconditions,
             ChangeSets = changeSets,
-            Includes = includes,
-            IncludeAlls = includeAlls,
-            ModifySqlRules = modifySqlRules
+            Includes = includes ?? (IReadOnlyList<IncludeDirective>)[],
+            IncludeAlls = includeAlls ?? (IReadOnlyList<IncludeAllDirective>)[],
+            ModifySqlRules = modifySqlRules ?? (IReadOnlyList<ModifySqlRule>)[]
         };
     }
 
@@ -134,16 +808,18 @@ internal static class ChangeModelMapper
         var author = node.GetRequiredString("author", "changeSet", filePath, props);
         var logicalFilePath = node.GetString("logicalFilePath", props) ?? changeLogLogicalFilePath;
 
-        var validCheckSums = new List<string>();
+        List<string>? validCheckSums = null;
         var vcsNode = node.GetProperty("validCheckSum");
         if (vcsNode is not null)
         {
+            validCheckSums = [];
             AddValidCheckSums(vcsNode, validCheckSums, props);
         }
 
         var vcsListNode = node.GetProperty("validCheckSums");
         if (vcsListNode is not null)
         {
+            validCheckSums ??= [];
             AddValidCheckSums(vcsListNode, validCheckSums, props);
         }
 
@@ -154,45 +830,59 @@ internal static class ChangeModelMapper
             preconditions = PreconditionModelCodec.ParseSet(preNode, filePath, props);
         }
 
-        var changes = new List<ChangeBase>();
+        IReadOnlyList<ChangeBase> changes = [];
         var changesNode = node.GetProperty("changes");
         if (changesNode is not null && changesNode.Kind == StructuredNodeKind.Array && changesNode.Items is not null)
         {
-            foreach (var item in changesNode.Items)
+            var changeItems = changesNode.Items;
+            var changeCount = changeItems.Count;
+            if (changeCount > 0)
             {
-                if (item.Kind != StructuredNodeKind.Object || item.Properties is null)
+                var changeList = new List<ChangeBase>(changeCount);
+                for (var i = 0; i < changeCount; i++)
                 {
-                    continue;
+                    var item = changeItems[i];
+                    if (item.Kind != StructuredNodeKind.Object || item.Properties is null)
+                    {
+                        continue;
+                    }
+
+                    var itemProps = item.Properties;
+                    var itemPropCount = itemProps.Count;
+                    for (var j = 0; j < itemPropCount; j++)
+                    {
+                        var kvp = itemProps[j];
+                        changeList.Add(ParseChange(kvp.Key, kvp.Value, filePath, props));
+                    }
                 }
 
-                foreach (var kvp in item.Properties)
-                {
-                    changes.Add(ParseChange(kvp.Key, kvp.Value, filePath, props));
-                }
+                changes = changeList;
             }
         }
 
-        var rollbacks = new List<RollbackDefinition>();
+        List<RollbackDefinition>? rollbacks = null;
         var rollbackNode = node.GetProperty("rollback");
         if (rollbackNode is not null)
         {
-            rollbacks.Add(ParseRollback(rollbackNode, filePath, props));
+            rollbacks = [ParseRollback(rollbackNode, filePath, props)];
         }
 
         var rollbacksNode = node.GetProperty("rollbacks");
         if (rollbacksNode is not null && rollbacksNode.Kind == StructuredNodeKind.Array && rollbacksNode.Items is not null)
         {
-            foreach (var rb in rollbacksNode.Items)
+            var rbItems = rollbacksNode.Items;
+            rollbacks ??= new List<RollbackDefinition>(rbItems.Count);
+            for (var i = 0; i < rbItems.Count; i++)
             {
-                rollbacks.Add(ParseRollback(rb, filePath, props));
+                rollbacks.Add(ParseRollback(rbItems[i], filePath, props));
             }
         }
 
-        var modifySqlRules = new List<ModifySqlRule>();
+        List<ModifySqlRule>? modifySqlRules = null;
         var modSqlNode = node.GetProperty("modifySql");
         if (modSqlNode is not null)
         {
-            modifySqlRules.AddRange(ParseModifySqlRules(modSqlNode, filePath, props));
+            modifySqlRules = ParseModifySqlRules(modSqlNode, filePath, props);
         }
 
         var oqsText = node.GetString("objectQuotingStrategy", props);
@@ -221,11 +911,11 @@ internal static class ChangeModelMapper
             ObjectQuotingStrategy = oqs,
             Created = node.GetString("created", props),
             RunWith = node.GetString("runWith", props),
-            ValidCheckSums = validCheckSums,
+            ValidCheckSums = validCheckSums ?? (IReadOnlyList<string>)[],
             Preconditions = preconditions,
             Changes = changes,
-            Rollbacks = rollbacks,
-            ModifySqlRules = modifySqlRules
+            Rollbacks = rollbacks ?? (IReadOnlyList<RollbackDefinition>)[],
+            ModifySqlRules = modifySqlRules ?? (IReadOnlyList<ModifySqlRule>)[]
         };
     }
 
@@ -249,41 +939,45 @@ internal static class ChangeModelMapper
 
         if (node.Kind == StructuredNodeKind.Array && node.Items is not null)
         {
-            if (node.Items.Count == 0)
+            var items = node.Items;
+            if (items.Count == 0)
             {
                 return new RollbackDefinition { IsExplicitEmpty = true };
             }
 
-            var changes = new List<ChangeBase>();
-            var sqlParts = new List<string>();
-            foreach (var item in node.Items)
+            List<ChangeBase>? changes = null;
+            List<string>? sqlParts = null;
+            for (var i = 0; i < items.Count; i++)
             {
+                var item = items[i];
                 if (item.Kind == StructuredNodeKind.Scalar)
                 {
                     var text = item.AsString(props);
                     if (!string.IsNullOrEmpty(text))
                     {
-                        sqlParts.Add(text);
+                        (sqlParts ??= []).Add(text);
                     }
                 }
                 else if (item.Kind == StructuredNodeKind.Object && item.Properties is not null)
                 {
-                    foreach (var kvp in item.Properties)
+                    var itemProps = item.Properties;
+                    for (var j = 0; j < itemProps.Count; j++)
                     {
-                        changes.Add(ParseChange(kvp.Key, kvp.Value, filePath, props));
+                        var kvp = itemProps[j];
+                        (changes ??= []).Add(ParseChange(kvp.Key, kvp.Value, filePath, props));
                     }
                 }
             }
 
-            if (changes.Count == 0 && sqlParts.Count > 0)
+            if (changes is null && sqlParts is not null)
             {
                 return new RollbackDefinition { RawSql = string.Join('\n', sqlParts) };
             }
 
             return new RollbackDefinition
             {
-                Changes = changes,
-                RawSql = sqlParts.Count > 0 ? string.Join('\n', sqlParts) : null
+                Changes = changes ?? (IReadOnlyList<ChangeBase>)[],
+                RawSql = sqlParts is not null ? string.Join('\n', sqlParts) : null
             };
         }
 
@@ -298,27 +992,36 @@ internal static class ChangeModelMapper
             var stripComments = node.GetBool("stripComments", true, props);
             var endDelimiter = node.GetString("endDelimiter", props);
 
-            var changes = new List<ChangeBase>();
+            List<ChangeBase>? changes = null;
             var changesNode = node.GetProperty("changes");
             if (changesNode is not null && changesNode.Kind == StructuredNodeKind.Array && changesNode.Items is not null)
             {
-                foreach (var item in changesNode.Items)
+                var changeItems = changesNode.Items;
+                changes = new List<ChangeBase>(changeItems.Count);
+                for (var i = 0; i < changeItems.Count; i++)
                 {
-                    if (item.Kind == StructuredNodeKind.Object && item.Properties is not null)
+                    var item = changeItems[i];
+                    if (item.Kind != StructuredNodeKind.Object || item.Properties is null)
                     {
-                        foreach (var kvp in item.Properties)
-                        {
-                            changes.Add(ParseChange(kvp.Key, kvp.Value, filePath, props));
-                        }
+                        continue;
+                    }
+
+                    var itemProps = item.Properties;
+                    for (var j = 0; j < itemProps.Count; j++)
+                    {
+                        var kvp = itemProps[j];
+                        changes.Add(ParseChange(kvp.Key, kvp.Value, filePath, props));
                     }
                 }
             }
 
             // Also support direct change entry object (e.g., rollback: { dropTable: { tableName: ... } })
-            if (changes.Count == 0 && string.IsNullOrEmpty(csId) && rawSql is null && node.Properties is not null)
+            if ((changes is null || changes.Count == 0) && string.IsNullOrEmpty(csId) && rawSql is null && node.Properties is not null)
             {
-                foreach (var kvp in node.Properties)
+                var nodeProps = node.Properties;
+                for (var j = 0; j < nodeProps.Count; j++)
                 {
+                    var kvp = nodeProps[j];
                     if (kvp.Key.Equals("splitStatements", StringComparison.OrdinalIgnoreCase) ||
                         kvp.Key.Equals("stripComments", StringComparison.OrdinalIgnoreCase) ||
                         kvp.Key.Equals("endDelimiter", StringComparison.OrdinalIgnoreCase) ||
@@ -327,11 +1030,11 @@ internal static class ChangeModelMapper
                         continue;
                     }
 
-                    changes.Add(ParseChange(kvp.Key, kvp.Value, filePath, props));
+                    (changes ??= []).Add(ParseChange(kvp.Key, kvp.Value, filePath, props));
                 }
             }
 
-            if (isExplicitEmpty || (changes.Count == 0 && string.IsNullOrEmpty(csId) && string.IsNullOrEmpty(rawSql)))
+            if (isExplicitEmpty || ((changes is null || changes.Count == 0) && string.IsNullOrEmpty(csId) && string.IsNullOrEmpty(rawSql)))
             {
                 return new RollbackDefinition
                 {
@@ -344,7 +1047,7 @@ internal static class ChangeModelMapper
 
             return new RollbackDefinition
             {
-                Changes = changes,
+                Changes = changes ?? (IReadOnlyList<ChangeBase>)[],
                 RawSql = rawSql,
                 SplitStatements = splitStatements,
                 StripComments = stripComments,
@@ -363,9 +1066,10 @@ internal static class ChangeModelMapper
         var rules = new List<ModifySqlRule>();
         if (node.Kind == StructuredNodeKind.Array && node.Items is not null)
         {
-            foreach (var item in node.Items)
+            var items = node.Items;
+            for (var i = 0; i < items.Count; i++)
             {
-                rules.AddRange(ParseModifySqlRules(item, filePath, props));
+                rules.AddRange(ParseModifySqlRules(items[i], filePath, props));
             }
 
             return rules;
@@ -399,13 +1103,20 @@ internal static class ChangeModelMapper
         var labels = node.GetString("labels", props);
         var applyToRollback = node.GetBool("applyToRollback", false, props);
 
-        foreach (var kvp in node.Properties)
+        var nodeProps = node.Properties;
+        for (var i = 0; i < nodeProps.Count; i++)
         {
-            switch (kvp.Key.ToLowerInvariant())
+            var kvp = nodeProps[i];
+            if (!ModifySqlKeys.TryGetValue(kvp.Key, out var key))
             {
-                case "dbms" or "context" or "contextfilter" or "labels" or "applytorollback":
+                throw new ChangeLogParseException($"Unknown modifySql operation '{kvp.Key}'.", filePath, kvp.Value.LineNumber > 0 ? kvp.Value.LineNumber : null);
+            }
+
+            switch (key)
+            {
+                case ModifySqlKey.Skip:
                     continue;
-                case "prepend":
+                case ModifySqlKey.Prepend:
                     rules.Add(new ModifySqlRule
                     {
                         Mode = ModifySqlMode.Prepend,
@@ -416,7 +1127,7 @@ internal static class ChangeModelMapper
                         ApplyToRollback = kvp.Value.GetBool("applyToRollback", applyToRollback, props)
                     });
                     break;
-                case "append":
+                case ModifySqlKey.Append:
                     rules.Add(new ModifySqlRule
                     {
                         Mode = ModifySqlMode.Append,
@@ -427,7 +1138,7 @@ internal static class ChangeModelMapper
                         ApplyToRollback = kvp.Value.GetBool("applyToRollback", applyToRollback, props)
                     });
                     break;
-                case "replace":
+                case ModifySqlKey.Replace:
                     rules.Add(new ModifySqlRule
                     {
                         Mode = ModifySqlMode.Replace,
@@ -439,7 +1150,7 @@ internal static class ChangeModelMapper
                         ApplyToRollback = kvp.Value.GetBool("applyToRollback", applyToRollback, props)
                     });
                     break;
-                case "regexpreplace":
+                case ModifySqlKey.RegExpReplace:
                     rules.Add(new ModifySqlRule
                     {
                         Mode = ModifySqlMode.RegExpReplace,
@@ -451,8 +1162,6 @@ internal static class ChangeModelMapper
                         ApplyToRollback = kvp.Value.GetBool("applyToRollback", applyToRollback, props)
                     });
                     break;
-                default:
-                    throw new ChangeLogParseException($"Unknown modifySql operation '{kvp.Key}'.", filePath, kvp.Value.LineNumber > 0 ? kvp.Value.LineNumber : null);
             }
         }
 
@@ -461,586 +1170,42 @@ internal static class ChangeModelMapper
 
     public static ChangeBase ParseChange(string changeName, StructuredNode node, string? filePath, PropertySubstitutor? props)
     {
-        return changeName.ToLowerInvariant() switch
+        if (ChangeParsers.TryGetValue(changeName, out var parser))
         {
-            // Table changes (4)
-            "createtable" => new CreateTableChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                Tablespace = node.GetString("tablespace", props),
-                Remarks = node.GetString("remarks", props),
-                IfNotExists = node.GetBool("ifNotExists", props),
-                TableType = node.GetString("tableType", props),
-                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
-            },
-            "droptable" => new DropTableChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                CascadeConstraints = node.GetBool("cascadeConstraints", props)
-            },
-            "renametable" => new RenameTableChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                OldTableName = node.GetRequiredString("oldTableName", changeName, filePath, props),
-                NewTableName = node.GetRequiredString("newTableName", changeName, filePath, props)
-            },
-            "settableremarks" => new SetTableRemarksChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                Remarks = node.GetString("remarks", props)
-            },
+            return parser(changeName, node, filePath, props);
+        }
 
-            // Column changes (11)
-            "addcolumn" => new AddColumnChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
-            },
-            "dropcolumn" => new DropColumnChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnName = node.GetString("columnName", props),
-                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
-            },
-            "renamecolumn" => new RenameColumnChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                OldColumnName = node.GetRequiredString("oldColumnName", changeName, filePath, props),
-                NewColumnName = node.GetRequiredString("newColumnName", changeName, filePath, props),
-                ColumnDataType = node.GetString("columnDataType", props),
-                Remarks = node.GetString("remarks", props)
-            },
-            "modifydatatype" => new ModifyDataTypeChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
-                NewDataType = node.GetRequiredString("newDataType", changeName, filePath, props)
-            },
-            "addautoincrement" => new AddAutoIncrementChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
-                ColumnDataType = node.GetString("columnDataType", props),
-                StartWith = node.GetInt64("startWith", props),
-                IncrementBy = node.GetInt64("incrementBy", props),
-                GenerationType = node.GetString("generationType", props),
-                DefaultOnNull = node.GetBool("defaultOnNull", props)
-            },
-            "adddefaultvalue" => new AddDefaultValueChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
-                ColumnDataType = node.GetString("columnDataType", props),
-                DefaultValue = node.GetString("defaultValue", props),
-                DefaultValueNumeric = node.GetString("defaultValueNumeric", props),
-                DefaultValueBoolean = node.GetBool("defaultValueBoolean", props),
-                DefaultValueDate = node.GetString("defaultValueDate", props),
-                DefaultValueComputed = node.GetString("defaultValueComputed", props),
-                DefaultValueSequenceNext = node.GetString("defaultValueSequenceNext", props),
-                DefaultValueConstraintName = node.GetString("defaultValueConstraintName", props)
-            },
-            "dropdefaultvalue" => new DropDefaultValueChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
-                ColumnDataType = node.GetString("columnDataType", props)
-            },
-            "addnotnullconstraint" => new AddNotNullConstraintChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
-                ColumnDataType = node.GetString("columnDataType", props),
-                DefaultNullValue = node.GetString("defaultNullValue", props),
-                ConstraintName = node.GetString("constraintName", props),
-                Validate = node.GetBool("validate", props)
-            },
-            "dropnotnullconstraint" => new DropNotNullConstraintChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
-                ColumnDataType = node.GetString("columnDataType", props),
-                ConstraintName = node.GetString("constraintName", props)
-            },
-            "setcolumnremarks" => new SetColumnRemarksChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnName = node.GetRequiredString("columnName", changeName, filePath, props),
-                ColumnDataType = node.GetString("columnDataType", props),
-                Remarks = node.GetString("remarks", props)
-            },
-            "mergecolumns" => new MergeColumnsChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                Column1Name = node.GetRequiredString("column1Name", changeName, filePath, props),
-                JoinString = node.GetString("joinString", props),
-                Column2Name = node.GetRequiredString("column2Name", changeName, filePath, props),
-                FinalColumnName = node.GetRequiredString("finalColumnName", changeName, filePath, props),
-                FinalColumnType = node.GetRequiredString("finalColumnType", changeName, filePath, props)
-            },
-
-            // Constraint changes (9)
-            "addprimarykey" => new AddPrimaryKeyChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnNames = node.GetRequiredString("columnNames", changeName, filePath, props),
-                ConstraintName = node.GetString("constraintName", props),
-                Tablespace = node.GetString("tablespace", props),
-                Clustered = node.GetBool("clustered", props),
-                ForIndexName = node.GetString("forIndexName", props),
-                ForIndexSchemaName = node.GetString("forIndexSchemaName", props),
-                ForIndexCatalogName = node.GetString("forIndexCatalogName", props),
-                Validate = node.GetBool("validate", props)
-            },
-            "dropprimarykey" => new DropPrimaryKeyChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ConstraintName = node.GetString("constraintName", props),
-                DropIndex = node.GetBool("dropIndex", props)
-            },
-            "addforeignkeyconstraint" => new AddForeignKeyConstraintChange
-            {
-                BaseTableCatalogName = node.GetString("baseTableCatalogName", props),
-                BaseTableSchemaName = node.GetString("baseTableSchemaName", props),
-                BaseTableName = node.GetRequiredString("baseTableName", changeName, filePath, props),
-                BaseColumnNames = node.GetRequiredString("baseColumnNames", changeName, filePath, props),
-                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props),
-                ReferencedTableCatalogName = node.GetString("referencedTableCatalogName", props),
-                ReferencedTableSchemaName = node.GetString("referencedTableSchemaName", props),
-                ReferencedTableName = node.GetRequiredString("referencedTableName", changeName, filePath, props),
-                ReferencedColumnNames = node.GetRequiredString("referencedColumnNames", changeName, filePath, props),
-                Deferrable = node.GetBool("deferrable", props),
-                InitiallyDeferred = node.GetBool("initiallyDeferred", props),
-                OnDelete = node.GetString("onDelete", props),
-                OnUpdate = node.GetString("onUpdate", props),
-                Validate = node.GetBool("validate", props)
-            },
-            "dropforeignkeyconstraint" => new DropForeignKeyConstraintChange
-            {
-                BaseTableCatalogName = node.GetString("baseTableCatalogName", props),
-                BaseTableSchemaName = node.GetString("baseTableSchemaName", props),
-                BaseTableName = node.GetRequiredString("baseTableName", changeName, filePath, props),
-                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props)
-            },
-            "dropallforeignkeyconstraints" => new DropAllForeignKeyConstraintsChange
-            {
-                BaseTableCatalogName = node.GetString("baseTableCatalogName", props),
-                BaseTableSchemaName = node.GetString("baseTableSchemaName", props),
-                BaseTableName = node.GetRequiredString("baseTableName", changeName, filePath, props)
-            },
-            "adduniqueconstraint" => new AddUniqueConstraintChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ColumnNames = node.GetRequiredString("columnNames", changeName, filePath, props),
-                ConstraintName = node.GetString("constraintName", props),
-                Tablespace = node.GetString("tablespace", props),
-                Deferrable = node.GetBool("deferrable", props),
-                InitiallyDeferred = node.GetBool("initiallyDeferred", props),
-                Disabled = node.GetBool("disabled", props),
-                Clustered = node.GetBool("clustered", props),
-                ForIndexName = node.GetString("forIndexName", props),
-                ForIndexSchemaName = node.GetString("forIndexSchemaName", props),
-                ForIndexCatalogName = node.GetString("forIndexCatalogName", props),
-                Validate = node.GetBool("validate", props)
-            },
-            "dropuniqueconstraint" => new DropUniqueConstraintChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props),
-                UniqueColumns = node.GetString("uniqueColumns", props)
-            },
-            "addcheckconstraint" => new AddCheckConstraintChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props),
-                ConstraintBody = node.GetString("constraintBody", props) ?? node.GetString("text", props) ?? string.Empty,
-                Validate = node.GetBool("validate", props),
-                Disabled = node.GetBool("disabled", props)
-            },
-            "dropcheckconstraint" => new DropCheckConstraintChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                ConstraintName = node.GetRequiredString("constraintName", changeName, filePath, props)
-            },
-
-            // Index / View / Sequence changes (9)
-            "createindex" => new CreateIndexChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                IndexName = node.GetRequiredString("indexName", changeName, filePath, props),
-                Tablespace = node.GetString("tablespace", props),
-                Unique = node.GetBool("unique", props),
-                Clustered = node.GetBool("clustered", props),
-                AssociatedWith = node.GetString("associatedWith", props),
-                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
-            },
-            "dropindex" => new DropIndexChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetString("tableName", props),
-                IndexName = node.GetRequiredString("indexName", changeName, filePath, props),
-                AssociatedWith = node.GetString("associatedWith", props)
-            },
-            "createview" => new CreateViewChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                ViewName = node.GetRequiredString("viewName", changeName, filePath, props),
-                SelectQuery = node.GetString("selectQuery", props) ?? node.GetString("text", props),
-                ReplaceIfExists = node.GetBool("replaceIfExists", props),
-                FullDefinition = node.GetBool("fullDefinition", props),
-                Path = node.GetString("path", props),
-                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
-                Encoding = node.GetString("encoding", props),
-                Remarks = node.GetString("remarks", props)
-            },
-            "dropview" => new DropViewChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                ViewName = node.GetRequiredString("viewName", changeName, filePath, props),
-                IfExists = node.GetBool("ifExists", props)
-            },
-            "renameview" => new RenameViewChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                OldViewName = node.GetRequiredString("oldViewName", changeName, filePath, props),
-                NewViewName = node.GetRequiredString("newViewName", changeName, filePath, props)
-            },
-            "createsequence" => new CreateSequenceChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                SequenceName = node.GetRequiredString("sequenceName", changeName, filePath, props),
-                StartValue = node.GetInt64("startValue", props),
-                IncrementBy = node.GetInt64("incrementBy", props),
-                MinValue = node.GetInt64("minValue", props),
-                MaxValue = node.GetInt64("maxValue", props),
-                Ordered = node.GetBool("ordered", props),
-                Cycle = node.GetBool("cycle", props),
-                CacheSize = node.GetInt64("cacheSize", props),
-                DataType = node.GetString("dataType", props)
-            },
-            "dropsequence" => new DropSequenceChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                SequenceName = node.GetRequiredString("sequenceName", changeName, filePath, props)
-            },
-            "altersequence" => new AlterSequenceChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                SequenceName = node.GetRequiredString("sequenceName", changeName, filePath, props),
-                IncrementBy = node.GetInt64("incrementBy", props),
-                MinValue = node.GetInt64("minValue", props),
-                MaxValue = node.GetInt64("maxValue", props),
-                Ordered = node.GetBool("ordered", props),
-                Cycle = node.GetBool("cycle", props),
-                CacheSize = node.GetInt64("cacheSize", props),
-                RestartWith = node.GetInt64("restartWith", props)
-            },
-            "renamesequence" => new RenameSequenceChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                OldSequenceName = node.GetRequiredString("oldSequenceName", changeName, filePath, props),
-                NewSequenceName = node.GetRequiredString("newSequenceName", changeName, filePath, props)
-            },
-
-            // Stored logic changes (10)
-            "createprocedure" => new CreateProcedureChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                ProcedureName = node.GetString("procedureName", props),
-                ProcedureText = node.GetString("procedureText", props) ?? node.GetString("text", props),
-                Path = node.GetString("path", props),
-                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
-                Encoding = node.GetString("encoding", props),
-                Dbms = node.GetString("dbms", props),
-                Comments = node.GetString("comments", props),
-                ReplaceIfExists = node.GetBool("replaceIfExists", props)
-            },
-            "dropprocedure" => new DropProcedureChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                ProcedureName = node.GetRequiredString("procedureName", changeName, filePath, props)
-            },
-            "createtrigger" => new CreateTriggerChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TriggerName = node.GetRequiredString("triggerName", changeName, filePath, props),
-                TableName = node.GetString("tableName", props),
-                TriggerBody = node.GetString("triggerBody", props) ?? node.GetString("text", props),
-                Path = node.GetString("path", props),
-                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
-                Encoding = node.GetString("encoding", props),
-                Dbms = node.GetString("dbms", props),
-                ReplaceIfExists = node.GetBool("replaceIfExists", props),
-                Disabled = node.GetBool("disabled", props)
-            },
-            "droptrigger" => new DropTriggerChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TriggerName = node.GetRequiredString("triggerName", changeName, filePath, props),
-                TableName = node.GetString("tableName", props)
-            },
-            "createfunction" => new CreateFunctionChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                FunctionName = node.GetRequiredString("functionName", changeName, filePath, props),
-                FunctionBody = node.GetString("functionBody", props) ?? node.GetString("text", props),
-                Path = node.GetString("path", props),
-                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
-                Encoding = node.GetString("encoding", props),
-                Dbms = node.GetString("dbms", props),
-                ReplaceIfExists = node.GetBool("replaceIfExists", props)
-            },
-            "dropfunction" => new DropFunctionChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                FunctionName = node.GetRequiredString("functionName", changeName, filePath, props)
-            },
-            "createpackage" => new CreatePackageChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                PackageName = node.GetRequiredString("packageName", changeName, filePath, props),
-                PackageText = node.GetString("packageText", props) ?? node.GetString("text", props),
-                Path = node.GetString("path", props),
-                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
-                Encoding = node.GetString("encoding", props),
-                Dbms = node.GetString("dbms", props),
-                ReplaceIfExists = node.GetBool("replaceIfExists", props)
-            },
-            "createpackagebody" => new CreatePackageBodyChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                PackageName = node.GetRequiredString("packageName", changeName, filePath, props),
-                PackageBodyText = node.GetString("packageBodyText", props) ?? node.GetString("text", props),
-                Path = node.GetString("path", props),
-                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", props),
-                Encoding = node.GetString("encoding", props),
-                Dbms = node.GetString("dbms", props),
-                ReplaceIfExists = node.GetBool("replaceIfExists", props)
-            },
-            "droppackage" => new DropPackageChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                PackageName = node.GetRequiredString("packageName", changeName, filePath, props)
-            },
-            "droppackagebody" => new DropPackageBodyChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                PackageName = node.GetRequiredString("packageName", changeName, filePath, props)
-            },
-
-            // Data and misc changes (14)
-            "insert" => new InsertChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                Dbms = node.GetString("dbms", props),
-                Columns = ParseColumns(node.GetProperty("columns"), filePath, props)
-            },
-            "update" => new UpdateChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                Where = node.GetString("where", props),
-                Columns = ParseColumns(node.GetProperty("columns"), filePath, props),
-                WhereParams = ParseWhereParams(node.GetProperty("whereParams"), filePath, props)
-            },
-            "delete" => new DeleteChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                Where = node.GetString("where", props),
-                WhereParams = ParseWhereParams(node.GetProperty("whereParams"), filePath, props)
-            },
-            "loaddata" => new LoadDataChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                File = node.GetRequiredString("file", changeName, filePath, props),
-                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", false, props),
-                Encoding = node.GetString("encoding", props),
-                Separator = node.GetString("separator", props) ?? ",",
-                QuoteChar = node.GetString("quoteChar", props) ?? "\"",
-                CommentLineStartsWith = node.GetProperty("commentLineStartsWith") is not null
-                    ? node.GetString("commentLineStartsWith", props)
-                    : "#",
-                UsePreparedStatements = node.GetBool("usePreparedStatements", props),
-                Columns = ParseLoadDataColumns(node.GetProperty("columns"), props)
-            },
-            "loadupdatedata" => new LoadUpdateDataChange
-            {
-                CatalogName = node.GetString("catalogName", props),
-                SchemaName = node.GetString("schemaName", props),
-                TableName = node.GetRequiredString("tableName", changeName, filePath, props),
-                File = node.GetRequiredString("file", changeName, filePath, props),
-                PrimaryKey = node.GetRequiredString("primaryKey", changeName, filePath, props),
-                OnlyUpdate = node.GetBool("onlyUpdate", false, props),
-                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", false, props),
-                Encoding = node.GetString("encoding", props),
-                Separator = node.GetString("separator", props) ?? ",",
-                QuoteChar = node.GetString("quoteChar", props) ?? "\"",
-                CommentLineStartsWith = node.GetProperty("commentLineStartsWith") is not null
-                    ? node.GetString("commentLineStartsWith", props)
-                    : "#",
-                UsePreparedStatements = node.GetBool("usePreparedStatements", props),
-                Columns = ParseLoadDataColumns(node.GetProperty("columns"), props)
-            },
-            "sql" => new SqlChange
-            {
-                Sql = node.Kind == StructuredNodeKind.Scalar
-                    ? (node.AsString(props) ?? string.Empty)
-                    : (node.GetString("sql", props) ?? node.GetString("text", props) ?? string.Empty),
-                Dbms = node.GetString("dbms", props),
-                SplitStatements = node.GetBool("splitStatements", true, props),
-                StripComments = node.GetBool("stripComments", false, props),
-                EndDelimiter = node.GetString("endDelimiter", props),
-                Comment = node.GetString("comment", props)
-            },
-            "sqlfile" => new SqlFileChange
-            {
-                Path = node.GetRequiredString("path", changeName, filePath, props),
-                RelativeToChangelogFile = node.GetBool("relativeToChangelogFile", false, props),
-                Encoding = node.GetString("encoding", props),
-                Dbms = node.GetString("dbms", props),
-                SplitStatements = node.GetBool("splitStatements", true, props),
-                StripComments = node.GetBool("stripComments", false, props),
-                EndDelimiter = node.GetString("endDelimiter", props)
-            },
-            "empty" => new EmptyChange(),
-            "stop" => new StopChange
-            {
-                Message = node.Kind == StructuredNodeKind.Scalar
-                    ? node.AsString(props)
-                    : (node.GetString("message", props) ?? node.GetString("text", props))
-            },
-            "output" => new OutputChange
-            {
-                Message = node.Kind == StructuredNodeKind.Scalar
-                    ? (node.AsString(props) ?? string.Empty)
-                    : (node.GetString("message", props) ?? node.GetString("text", props) ?? string.Empty),
-                Target = node.GetString("target", props)
-            },
-            "tagdatabase" => new TagDatabaseChange
-            {
-                Tag = node.Kind == StructuredNodeKind.Scalar
-                    ? (node.AsString(props) ?? string.Empty)
-                    : node.GetRequiredString("tag", changeName, filePath, props)
-            },
-            "executecommand" => new ExecuteCommandChange
-            {
-                Executable = node.GetRequiredString("executable", changeName, filePath, props),
-                Os = node.GetString("os", props),
-                Timeout = node.GetString("timeout", props),
-                Args = ParseArgs(node.GetProperty("args"), props)
-            },
-            "customchange" => new CustomChange
-            {
-                ClassName = node.GetRequiredString("className", changeName, filePath, props) ?? string.Empty,
-                Params = PreconditionModelCodec.ParseParams(node.GetProperty("params"), props)
-            },
-            "addlookuptable" => new AddLookupTableChange
-            {
-                ExistingTableCatalogName = node.GetString("existingTableCatalogName", props),
-                ExistingTableSchemaName = node.GetString("existingTableSchemaName", props),
-                ExistingTableName = node.GetRequiredString("existingTableName", changeName, filePath, props),
-                ExistingColumnName = node.GetRequiredString("existingColumnName", changeName, filePath, props),
-                NewTableCatalogName = node.GetString("newTableCatalogName", props),
-                NewTableSchemaName = node.GetString("newTableSchemaName", props),
-                NewTableName = node.GetRequiredString("newTableName", changeName, filePath, props),
-                NewColumnName = node.GetRequiredString("newColumnName", changeName, filePath, props),
-                NewColumnDataType = node.GetString("newColumnDataType", props),
-                ConstraintName = node.GetString("constraintName", props)
-            },
-            _ => throw new ChangeLogParseException($"Unknown change type '{changeName}'.", filePath, node.LineNumber > 0 ? node.LineNumber : null)
-        };
+        throw new ChangeLogParseException($"Unknown change type '{changeName}'.", filePath, node.LineNumber > 0 ? node.LineNumber : null);
     }
 
     public static List<ColumnConfig> ParseColumns(StructuredNode? node, string? filePath, PropertySubstitutor? props)
     {
-        var list = new List<ColumnConfig>();
         if (node is null)
         {
-            return list;
+            return [];
         }
 
         if (node.Kind == StructuredNodeKind.Array && node.Items is not null)
         {
-            foreach (var item in node.Items)
+            var items = node.Items;
+            var list = new List<ColumnConfig>(items.Count);
+            for (var i = 0; i < items.Count; i++)
             {
+                var item = items[i];
                 var colNode = item.GetProperty("column") ?? item;
                 list.Add(ParseColumn(colNode, filePath, props));
             }
-        }
-        else if (node.Kind == StructuredNodeKind.Object)
-        {
-            var colNode = node.GetProperty("column") ?? node;
-            list.Add(ParseColumn(colNode, filePath, props));
+
+            return list;
         }
 
-        return list;
+        if (node.Kind == StructuredNodeKind.Object)
+        {
+            var colNode = node.GetProperty("column") ?? node;
+            return [ParseColumn(colNode, filePath, props)];
+        }
+
+        return [];
     }
 
     public static ColumnConfig ParseColumn(StructuredNode node, string? filePath, PropertySubstitutor? props)
@@ -1109,14 +1274,16 @@ internal static class ChangeModelMapper
 
     public static List<LoadDataColumnConfig> ParseLoadDataColumns(StructuredNode? node, PropertySubstitutor? props)
     {
-        var list = new List<LoadDataColumnConfig>();
         if (node is null || node.Kind != StructuredNodeKind.Array || node.Items is null)
         {
-            return list;
+            return [];
         }
 
-        foreach (var item in node.Items)
+        var items = node.Items;
+        var list = new List<LoadDataColumnConfig>(items.Count);
+        for (var i = 0; i < items.Count; i++)
         {
+            var item = items[i];
             var colNode = item.GetProperty("column") ?? item;
             var typeText = colNode.GetString("type", props);
             list.Add(new LoadDataColumnConfig
@@ -1140,14 +1307,16 @@ internal static class ChangeModelMapper
 
     private static List<ColumnConfig> ParseWhereParams(StructuredNode? node, string? filePath, PropertySubstitutor? props)
     {
-        var list = new List<ColumnConfig>();
         if (node is null || node.Kind != StructuredNodeKind.Array || node.Items is null)
         {
-            return list;
+            return [];
         }
 
-        foreach (var item in node.Items)
+        var items = node.Items;
+        var list = new List<ColumnConfig>(items.Count);
+        for (var i = 0; i < items.Count; i++)
         {
+            var item = items[i];
             var paramNode = item.GetProperty("param") ?? item.GetProperty("column") ?? item;
             list.Add(new ColumnConfig
             {
@@ -1167,14 +1336,16 @@ internal static class ChangeModelMapper
 
     private static List<string> ParseArgs(StructuredNode? node, PropertySubstitutor? props)
     {
-        var args = new List<string>();
         if (node is null || node.Kind != StructuredNodeKind.Array || node.Items is null)
         {
-            return args;
+            return [];
         }
 
-        foreach (var item in node.Items)
+        var items = node.Items;
+        var args = new List<string>(items.Count);
+        for (var i = 0; i < items.Count; i++)
         {
+            var item = items[i];
             if (item.Kind == StructuredNodeKind.Scalar)
             {
                 args.Add(item.AsString(props) ?? string.Empty);
@@ -1205,50 +1376,109 @@ internal static class ChangeModelMapper
         }
         else if (node.Kind == StructuredNodeKind.Array && node.Items is not null)
         {
-            foreach (var item in node.Items)
+            var items = node.Items;
+            for (var i = 0; i < items.Count; i++)
             {
-                AddValidCheckSums(item, target, props);
+                AddValidCheckSums(items[i], target, props);
             }
         }
     }
 
-    public static OnValidationFail ParseOnValidationFail(string? value) =>
-        value?.Trim().ToUpperInvariant() switch
+    public static OnValidationFail ParseOnValidationFail(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
         {
-            "MARK_RAN" or "MARKRAN" => OnValidationFail.MarkRan,
-            _ => OnValidationFail.Halt
-        };
+            return OnValidationFail.Halt;
+        }
 
-    public static RunOrder ParseRunOrder(string? value) =>
-        value?.Trim().ToLowerInvariant() switch
-        {
-            "first" => RunOrder.First,
-            "last" => RunOrder.Last,
-            _ => RunOrder.Default
-        };
+        return OnValidationFailMap.TryGetValue(value.Trim(), out var result) ? result : OnValidationFail.Halt;
+    }
 
-    public static ModifySqlMode ParseModifySqlMode(string? value) =>
-        value?.Trim().ToLowerInvariant() switch
+    public static RunOrder ParseRunOrder(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
         {
-            "append" => ModifySqlMode.Append,
-            "replace" => ModifySqlMode.Replace,
-            "regexpreplace" or "regexp_replace" => ModifySqlMode.RegExpReplace,
-            _ => ModifySqlMode.Prepend
-        };
+            return RunOrder.Default;
+        }
 
-    public static LoadDataColumnType ParseLoadDataColumnType(string value) =>
-        value.Trim().ToUpperInvariant() switch
+        return RunOrderMap.TryGetValue(value.Trim(), out var result) ? result : RunOrder.Default;
+    }
+
+    public static ModifySqlMode ParseModifySqlMode(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
         {
-            "NUMERIC" or "NUMBER" or "INT" or "INTEGER" or "BIGINT" or "DECIMAL" or "DOUBLE" or "FLOAT" => LoadDataColumnType.Numeric,
-            "DATE" or "DATETIME" or "TIMESTAMP" or "TIME" => LoadDataColumnType.Date,
-            "BOOLEAN" or "BOOL" => LoadDataColumnType.Boolean,
-            "COMPUTED" => LoadDataColumnType.Computed,
-            "SEQUENCE" => LoadDataColumnType.Sequence,
-            "BLOB" => LoadDataColumnType.Blob,
-            "CLOB" => LoadDataColumnType.Clob,
-            "UUID" => LoadDataColumnType.Uuid,
-            "SKIP" => LoadDataColumnType.Skip,
-            "STRING" or "VARCHAR" or "CHAR" or "TEXT" => LoadDataColumnType.String,
-            _ => LoadDataColumnType.Unknown
-        };
+            return ModifySqlMode.Prepend;
+        }
+
+        return ModifySqlModeMap.TryGetValue(value.Trim(), out var result) ? result : ModifySqlMode.Prepend;
+    }
+
+    public static LoadDataColumnType ParseLoadDataColumnType(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return LoadDataColumnType.Unknown;
+        }
+
+        return LoadDataColumnTypeMap.TryGetValue(value.Trim(), out var result) ? result : LoadDataColumnType.Unknown;
+    }
+
+    // Span-based fast overloads for streaming parsers
+    public static OnValidationFail ParseOnValidationFailSpan(ReadOnlySpan<char> value)
+    {
+        var trimmed = value.Trim();
+        if (trimmed.IsEmpty)
+        {
+            return OnValidationFail.Halt;
+        }
+
+        return trimmed.Equals("MARK_RAN", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("MARKRAN", StringComparison.OrdinalIgnoreCase)
+            ? OnValidationFail.MarkRan
+            : OnValidationFail.Halt;
+    }
+
+    public static RunOrder ParseRunOrderSpan(ReadOnlySpan<char> value)
+    {
+        var trimmed = value.Trim();
+        if (trimmed.IsEmpty)
+        {
+            return RunOrder.Default;
+        }
+
+        if (trimmed.Equals("first", StringComparison.OrdinalIgnoreCase))
+        {
+            return RunOrder.First;
+        }
+
+        if (trimmed.Equals("last", StringComparison.OrdinalIgnoreCase))
+        {
+            return RunOrder.Last;
+        }
+
+        return RunOrder.Default;
+    }
+
+    public static ModifySqlMode ParseModifySqlModeSpan(ReadOnlySpan<char> value)
+    {
+        var trimmed = value.Trim();
+        if (trimmed.Equals("append", StringComparison.OrdinalIgnoreCase))
+        {
+            return ModifySqlMode.Append;
+        }
+
+        if (trimmed.Equals("replace", StringComparison.OrdinalIgnoreCase))
+        {
+            return ModifySqlMode.Replace;
+        }
+
+        if (trimmed.Equals("regexpreplace", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Equals("regexp_replace", StringComparison.OrdinalIgnoreCase))
+        {
+            return ModifySqlMode.RegExpReplace;
+        }
+
+        return ModifySqlMode.Prepend;
+    }
 }

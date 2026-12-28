@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 using DotSchema.Core.Expressions;
 using DotSchema.Core.Model;
@@ -10,6 +11,9 @@ namespace DotSchema.Core.Sql;
 /// </summary>
 public static class ModifySqlApplier
 {
+    private const int MaxRegexCacheSize = 256;
+    private static readonly ConcurrentDictionary<string, Regex> RegexCache = new(StringComparer.Ordinal);
+
     public static string Apply(
         string sql,
         IReadOnlyList<ModifySqlRule>? rules,
@@ -24,8 +28,9 @@ public static class ModifySqlApplier
         }
 
         var result = sql;
-        foreach (var rule in rules)
+        for (var i = 0; i < rules.Count; i++)
         {
+            var rule = rules[i];
             if (isRollback && !rule.ApplyToRollback)
             {
                 continue;
@@ -53,7 +58,7 @@ public static class ModifySqlApplier
                 ModifySqlMode.Replace when !string.IsNullOrEmpty(rule.Replace) =>
                     result.Replace(rule.Replace, rule.With ?? string.Empty, StringComparison.Ordinal),
                 ModifySqlMode.RegExpReplace when !string.IsNullOrEmpty(rule.Replace) =>
-                    Regex.Replace(result, rule.Replace, rule.With ?? string.Empty, RegexOptions.None, TimeSpan.FromSeconds(5)),
+                    GetOrCreateRegex(rule.Replace).Replace(result, rule.With ?? string.Empty),
                 _ => result
             };
         }
@@ -75,12 +80,29 @@ public static class ModifySqlApplier
         }
 
         var result = new List<SqlStatement>(statements.Count);
-        foreach (var stmt in statements)
+        for (var i = 0; i < statements.Count; i++)
         {
+            var stmt = statements[i];
             var modified = Apply(stmt.Sql, rules, targetDbms, runtimeContexts, runtimeLabelFilter, isRollback);
-            result.Add(stmt with { Sql = modified });
+            result.Add(ReferenceEquals(modified, stmt.Sql) ? stmt : stmt with { Sql = modified });
         }
 
         return result;
+    }
+
+    private static Regex GetOrCreateRegex(string pattern)
+    {
+        if (RegexCache.TryGetValue(pattern, out var cached))
+        {
+            return cached;
+        }
+
+        var regex = new Regex(pattern, RegexOptions.None, TimeSpan.FromSeconds(5));
+        if (RegexCache.Count < MaxRegexCacheSize)
+        {
+            RegexCache.TryAdd(pattern, regex);
+        }
+
+        return regex;
     }
 }

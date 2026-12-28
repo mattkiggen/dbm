@@ -1,4 +1,7 @@
+using System.Buffers;
+using System.Collections.Frozen;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using DotSchema.Core.Exceptions;
 using DotSchema.Parsers.Common;
@@ -9,25 +12,115 @@ namespace DotSchema.Parsers.Yaml;
 /// Custom zero-reflection, Native AOT compatible YAML 1.2 subset parser.
 /// Supports block/flow mappings and sequences, multiline | and > scalars with chomping,
 /// anchors (&amp;), aliases (*), merge keys (&lt;&lt;), comments, single/double-quoted and plain scalars.
+/// Zero-copy line-slice design over the original input string.
 /// </summary>
 internal sealed class AotYamlParser
 {
-    private readonly string[] _lines;
+    private static readonly SearchValues<char> NewLineChars = SearchValues.Create("\r\n");
+    private static readonly SearchValues<char> CommentOrQuoteChars = SearchValues.Create("#'\"");
+    private static readonly SearchValues<char> MappingColonSpecials = SearchValues.Create(":#'\"");
+
+    private static readonly FrozenSet<string> CommonKeys = new[]
+    {
+        "databaseChangeLog", "changeSet", "id", "author", "logicalFilePath", "objectQuotingStrategy",
+        "context", "contextFilter", "labels", "dbms", "comment", "runAlways", "runOnChange",
+        "failOnError", "runInTransaction", "ignore", "onValidationFail", "runOrder", "created",
+        "runWith", "validCheckSum", "validCheckSums", "preConditions", "changes", "rollback",
+        "rollbacks", "modifySql", "property", "include", "includeAll", "prepend", "append",
+        "replace", "regExpReplace", "applyToRollback", "onFail", "onError", "onSqlOutput",
+        "onFailMessage", "onErrorMessage", "createTable", "dropTable", "renameTable",
+        "setTableRemarks", "addColumn", "dropColumn", "renameColumn", "modifyDataType",
+        "addAutoIncrement", "addDefaultValue", "dropDefaultValue", "addNotNullConstraint",
+        "dropNotNullConstraint", "setColumnRemarks", "mergeColumns", "addPrimaryKey",
+        "dropPrimaryKey", "addForeignKeyConstraint", "dropForeignKeyConstraint",
+        "dropAllForeignKeyConstraints", "addUniqueConstraint", "dropUniqueConstraint",
+        "addCheckConstraint", "dropCheckConstraint", "createIndex", "dropIndex", "createView",
+        "dropView", "renameView", "createSequence", "dropSequence", "alterSequence",
+        "renameSequence", "createProcedure", "dropProcedure", "createTrigger", "dropTrigger",
+        "createFunction", "dropFunction", "createPackage", "createPackageBody", "dropPackage",
+        "dropPackageBody", "insert", "update", "delete", "loadData", "loadUpdateData", "sql",
+        "sqlFile", "empty", "stop", "output", "tagDatabase", "executeCommand", "customChange",
+        "addLookupTable", "tableName", "schemaName", "catalogName", "tablespace", "remarks",
+        "columns", "column", "name", "type", "constraints", "primaryKey", "primaryKeyName",
+        "nullable", "unique", "uniqueConstraintName", "foreignKeyName", "references",
+        "defaultValue", "defaultValueNumeric", "defaultValueBoolean", "defaultValueDate",
+        "defaultValueComputed", "defaultValueSequenceNext", "value", "valueNumeric",
+        "valueBoolean", "valueDate", "valueComputed", "indexName", "splitStatements",
+        "stripComments", "endDelimiter", "path", "file", "relativeToChangelogFile",
+        "encoding", "where", "whereParams", "param", "params", "args", "arg",
+        "columnName", "columnNames", "oldColumnName", "newColumnName", "oldTableName",
+        "newTableName", "columnDataType", "newDataType", "constraintName", "autoIncrement",
+        "startWith", "incrementBy", "cascadeConstraints", "selectQuery", "viewName",
+        "sequenceName", "separator", "quoteChar", "commentLineStartsWith", "errorIfMissing",
+        "errorIfMissingOrEmpty", "global", "minDepth", "maxDepth", "endsWithFilter",
+        "resourceFilter", "resourceComparator", "expectedResult", "expectedRows",
+        "strategy", "className", "message", "target", "tag", "executable", "os", "timeout",
+        "globalArgs", "stages", "actions", "endStage", "command", "cmd", "if", "cmdArgs"
+    }.ToFrozenSet(StringComparer.Ordinal);
+
+    private static readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> CommonKeysLookup =
+        CommonKeys.GetAlternateLookup<ReadOnlySpan<char>>();
+
+    private readonly struct LineSlice(int start, int length)
+    {
+        public readonly int Start = start;
+        public readonly int Length = length;
+    }
+
+    private readonly string _content;
+    private readonly LineSlice[] _lines;
+    private readonly int _lineCount;
     private readonly string? _filePath;
-    private readonly Dictionary<string, StructuredNode> _anchors = new(StringComparer.Ordinal);
+    private Dictionary<string, StructuredNode>? _anchors;
+    private StringBuilder? _reusableSb;
     private int _lineIndex;
 
     private AotYamlParser(string content, string? filePath)
     {
+        _content = content;
         _filePath = filePath;
-        var normalized = content.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
-        // Strip UTF-8 BOM if present
-        if (normalized.Length > 0 && normalized[0] == '\uFEFF')
+
+        var span = content.AsSpan();
+        var pos = (span.Length > 0 && span[0] == '\uFEFF') ? 1 : 0;
+
+        var estimatedLines = Math.Clamp((span.Length - pos) / 28, 16, 1_000_000);
+        var slices = new LineSlice[estimatedLines];
+        var count = 0;
+
+        while (true)
         {
-            normalized = normalized[1..];
+            var rem = span[pos..];
+            var rel = rem.IndexOfAny(NewLineChars);
+            if (rel < 0)
+            {
+                if (count == slices.Length)
+                {
+                    Array.Resize(ref slices, slices.Length * 2);
+                }
+
+                slices[count++] = new LineSlice(pos, rem.Length);
+                break;
+            }
+
+            if (count == slices.Length)
+            {
+                Array.Resize(ref slices, slices.Length * 2);
+            }
+
+            slices[count++] = new LineSlice(pos, rel);
+            pos += rel;
+            if (span[pos] == '\r' && pos + 1 < span.Length && span[pos + 1] == '\n')
+            {
+                pos += 2;
+            }
+            else
+            {
+                pos += 1;
+            }
         }
 
-        _lines = normalized.Split('\n');
+        _lines = slices;
+        _lineCount = count;
         _lineIndex = 0;
     }
 
@@ -37,25 +130,44 @@ internal sealed class AotYamlParser
         return parser.ParseDocument();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ReadOnlySpan<char> GetLine(int index)
+    {
+        var s = _lines[index];
+        return _content.AsSpan(s.Start, s.Length);
+    }
+
+    private StringBuilder GetReusableBuilder()
+    {
+        var sb = _reusableSb ??= new StringBuilder(128);
+        sb.Clear();
+        return sb;
+    }
+
+    private void SetAnchor(string name, StructuredNode node)
+    {
+        (_anchors ??= new Dictionary<string, StructuredNode>(StringComparer.Ordinal))[name] = node;
+    }
+
     private StructuredNode ParseDocument()
     {
         SkipEmptyCommentsAndDirectives();
-        if (_lineIndex < _lines.Length && IsDocMarker(_lines[_lineIndex], "---"))
+        if (_lineIndex < _lineCount && IsDocMarker(GetLine(_lineIndex), "---"))
         {
             _lineIndex++;
             SkipEmptyCommentsAndDirectives();
         }
 
-        if (_lineIndex >= _lines.Length || IsDocMarker(_lines[_lineIndex], "..."))
+        if (_lineIndex >= _lineCount || IsDocMarker(GetLine(_lineIndex), "..."))
         {
             return StructuredNode.NullNode;
         }
 
-        var indent = CountIndent(_lines[_lineIndex]);
+        var indent = CountIndent(GetLine(_lineIndex));
         var result = ParseNodeAtIndent(indent);
 
         SkipEmptyCommentsAndDirectives();
-        if (_lineIndex < _lines.Length && IsDocMarker(_lines[_lineIndex], "..."))
+        if (_lineIndex < _lineCount && IsDocMarker(GetLine(_lineIndex), "..."))
         {
             _lineIndex++;
         }
@@ -66,12 +178,12 @@ internal sealed class AotYamlParser
     private StructuredNode ParseNodeAtIndent(int indent)
     {
         SkipEmptyAndComments();
-        if (_lineIndex >= _lines.Length || IsDocMarker(_lines[_lineIndex], "..."))
+        if (_lineIndex >= _lineCount || IsDocMarker(GetLine(_lineIndex), "..."))
         {
             return StructuredNode.NullNode;
         }
 
-        var line = _lines[_lineIndex];
+        var line = GetLine(_lineIndex);
         var currentIndent = CountIndent(line);
         if (currentIndent < indent)
         {
@@ -81,17 +193,18 @@ internal sealed class AotYamlParser
         var content = line[currentIndent..];
 
         // Handle top-level anchor/alias on standalone line
-        if (TryExtractLeadingAnchor(content, out var anchorName, out var afterAnchor))
+        if (content.Length > 0 && content[0] == '&' && TryExtractLeadingAnchor(content, out var anchorSpan, out var afterAnchor))
         {
+            var anchorName = anchorSpan.ToString();
             var trimmedAfter = StripInlineComment(afterAnchor).Trim();
-            if (trimmedAfter.Length == 0)
+            if (trimmedAfter.IsEmpty)
             {
                 _lineIndex++;
                 SkipEmptyAndComments();
-                var anchored = _lineIndex < _lines.Length && CountIndent(_lines[_lineIndex]) >= currentIndent
-                    ? ParseNodeAtIndent(CountIndent(_lines[_lineIndex]))
+                var anchored = _lineIndex < _lineCount && CountIndent(GetLine(_lineIndex)) >= currentIndent
+                    ? ParseNodeAtIndent(CountIndent(GetLine(_lineIndex)))
                     : StructuredNode.NullNode;
-                _anchors[anchorName] = anchored;
+                SetAnchor(anchorName, anchored);
                 return anchored;
             }
 
@@ -100,19 +213,19 @@ internal sealed class AotYamlParser
                 var lineNo = _lineIndex + 1;
                 _lineIndex++;
                 var block = StructuredNode.Scalar(ParseBlockScalar(currentIndent, folded, chomp, explicitIndent), lineNo);
-                _anchors[anchorName] = block;
+                SetAnchor(anchorName, block);
                 return block;
             }
 
-            if (trimmedAfter.StartsWith('[') || trimmedAfter.StartsWith('{'))
+            if (trimmedAfter[0] is '[' or '{')
             {
                 var flowNode = ParseFlowValue(trimmedAfter, _lineIndex + 1);
-                _anchors[anchorName] = flowNode;
+                SetAnchor(anchorName, flowNode);
                 return flowNode;
             }
 
             var scalarNode = ParseScalar(trimmedAfter, _lineIndex + 1);
-            _anchors[anchorName] = scalarNode;
+            SetAnchor(anchorName, scalarNode);
             _lineIndex++;
             return scalarNode;
         }
@@ -122,20 +235,20 @@ internal sealed class AotYamlParser
             return ParseBlockSequence(currentIndent);
         }
 
-        if (content.StartsWith('[') || content.StartsWith('{'))
+        if (content.Length > 0 && content[0] is '[' or '{')
         {
             var trimmed = StripInlineComment(content).Trim();
-            var lineNo = _lineIndex + 1;
-            var flow = ParseFlowValue(trimmed, lineNo);
-            return flow;
+            return ParseFlowValue(trimmed, _lineIndex + 1);
         }
 
+        var contentStartOffset = _lines[_lineIndex].Start + currentIndent;
         if (TrySplitMappingEntry(content, out _, out _, out _))
         {
-            return ParseBlockMapping(currentIndent);
+            return ParseBlockMapping(currentIndent, hasFirstLineOverride: false, firstOverrideStart: contentStartOffset, firstOverrideLength: content.Length);
         }
 
-        if (IsBlockScalarHeader(StripInlineComment(content).Trim(), out var isFolded, out var chompMode, out var expIndent))
+        var strippedContent = StripInlineComment(content).Trim();
+        if (IsBlockScalarHeader(strippedContent, out var isFolded, out var chompMode, out var expIndent))
         {
             var lineNo = _lineIndex + 1;
             _lineIndex++;
@@ -144,64 +257,87 @@ internal sealed class AotYamlParser
 
         var scalarLine = _lineIndex + 1;
         _lineIndex++;
-        return ParseScalar(StripInlineComment(content).Trim(), scalarLine);
+        return ParseScalar(strippedContent, scalarLine);
     }
 
-    private StructuredNode ParseBlockSequence(int seqIndent)
+    private StructuredNode ParseBlockSequence(int seqIndent, bool hasFirstLineOverride = false, int firstOverrideStart = 0, int firstOverrideLength = 0)
     {
         var items = new List<StructuredNode>();
         var startLine = _lineIndex + 1;
+        var useOverride = hasFirstLineOverride;
 
-        while (_lineIndex < _lines.Length)
+        while (_lineIndex < _lineCount)
         {
-            SkipEmptyAndComments();
-            if (_lineIndex >= _lines.Length || IsDocMarker(_lines[_lineIndex], "..."))
+            ReadOnlySpan<char> line;
+            int currentIndent;
+            ReadOnlySpan<char> content;
+            int contentAbsStart;
+
+            if (useOverride)
             {
-                break;
+                useOverride = false;
+                currentIndent = seqIndent;
+                content = _content.AsSpan(firstOverrideStart, firstOverrideLength);
+                contentAbsStart = firstOverrideStart;
+            }
+            else
+            {
+                SkipEmptyAndComments();
+                if (_lineIndex >= _lineCount || IsDocMarker(GetLine(_lineIndex), "..."))
+                {
+                    break;
+                }
+
+                line = GetLine(_lineIndex);
+                currentIndent = CountIndent(line);
+                if (currentIndent < seqIndent)
+                {
+                    break;
+                }
+
+                if (currentIndent > seqIndent)
+                {
+                    throw new ChangeLogParseException("Unexpected indentation in YAML sequence.", _filePath, _lineIndex + 1);
+                }
+
+                content = line[currentIndent..];
+                contentAbsStart = _lines[_lineIndex].Start + currentIndent;
             }
 
-            var line = _lines[_lineIndex];
-            var currentIndent = CountIndent(line);
-            if (currentIndent < seqIndent)
-            {
-                break;
-            }
-
-            if (currentIndent > seqIndent)
-            {
-                throw new ChangeLogParseException("Unexpected indentation in YAML sequence.", _filePath, _lineIndex + 1);
-            }
-
-            var content = line[currentIndent..];
             if (!IsSequenceItem(content))
             {
                 break;
             }
 
             var itemLineNo = _lineIndex + 1;
-            var afterDash = content.Length > 1 ? content[1..] : string.Empty;
+            var afterDashOffset = 1;
+            var afterDash = content.Length > 1 ? content[1..] : default;
             var spacesAfterDash = CountLeadingSpaces(afterDash);
             var itemContent = afterDash[spacesAfterDash..];
+            var itemContentAbsStart = contentAbsStart + afterDashOffset + spacesAfterDash;
             var itemIndent = currentIndent + 1 + spacesAfterDash;
 
             // Handle anchor directly after '-'
             string? itemAnchor = null;
-            if (TryExtractLeadingAnchor(itemContent, out var aName, out var restAfterAnchor))
+            var trimmedLead = itemContent.TrimStart();
+            if (trimmedLead.Length > 0 && trimmedLead[0] == '&' && TryExtractLeadingAnchor(itemContent, out var aSpan, out var restAfterAnchor))
             {
-                itemAnchor = aName;
+                itemAnchor = aSpan.ToString();
+                var consumed = itemContent.Length - restAfterAnchor.Length;
+                itemContentAbsStart += consumed;
                 itemContent = restAfterAnchor;
             }
 
             var stripped = StripInlineComment(itemContent).Trim();
 
             StructuredNode item;
-            if (stripped.Length == 0)
+            if (stripped.IsEmpty)
             {
                 _lineIndex++;
                 SkipEmptyAndComments();
-                if (_lineIndex < _lines.Length && CountIndent(_lines[_lineIndex]) > seqIndent)
+                if (_lineIndex < _lineCount && CountIndent(GetLine(_lineIndex)) > seqIndent)
                 {
-                    item = ParseNodeAtIndent(CountIndent(_lines[_lineIndex]));
+                    item = ParseNodeAtIndent(CountIndent(GetLine(_lineIndex)));
                 }
                 else
                 {
@@ -213,21 +349,17 @@ internal sealed class AotYamlParser
                 _lineIndex++;
                 item = StructuredNode.Scalar(ParseBlockScalar(seqIndent, folded, chomp, explicitIndent), itemLineNo);
             }
-            else if (stripped.StartsWith('[') || stripped.StartsWith('{'))
+            else if (stripped[0] is '[' or '{')
             {
                 item = ParseFlowValue(itemContent.TrimStart(), itemLineNo);
             }
             else if (IsSequenceItem(itemContent))
             {
-                // Nested sequence on same line: "- - a"
-                _lines[_lineIndex] = new string(' ', itemIndent) + itemContent;
-                item = ParseBlockSequence(itemIndent);
+                item = ParseBlockSequence(itemIndent, hasFirstLineOverride: true, itemContentAbsStart, itemContent.Length);
             }
             else if (TrySplitMappingEntry(itemContent, out _, out _, out _))
             {
-                // Inline mapping item: "- key: value"
-                _lines[_lineIndex] = new string(' ', itemIndent) + itemContent;
-                item = ParseBlockMapping(itemIndent);
+                item = ParseBlockMapping(itemIndent, hasFirstLineOverride: true, itemContentAbsStart, itemContent.Length);
             }
             else
             {
@@ -237,7 +369,7 @@ internal sealed class AotYamlParser
 
             if (itemAnchor is not null)
             {
-                _anchors[itemAnchor] = item;
+                SetAnchor(itemAnchor, item);
             }
 
             items.Add(item);
@@ -246,32 +378,43 @@ internal sealed class AotYamlParser
         return StructuredNode.Array(items, startLine);
     }
 
-    private StructuredNode ParseBlockMapping(int mapIndent)
+    private StructuredNode ParseBlockMapping(int mapIndent, bool hasFirstLineOverride = false, int firstOverrideStart = 0, int firstOverrideLength = 0)
     {
-        var props = new List<KeyValuePair<string, StructuredNode>>();
+        var props = new List<KeyValuePair<string, StructuredNode>>(6);
         var startLine = _lineIndex + 1;
+        var useOverride = hasFirstLineOverride;
 
-        while (_lineIndex < _lines.Length)
+        while (_lineIndex < _lineCount)
         {
-            SkipEmptyAndComments();
-            if (_lineIndex >= _lines.Length || IsDocMarker(_lines[_lineIndex], "..."))
+            ReadOnlySpan<char> content;
+            if (useOverride)
             {
-                break;
+                useOverride = false;
+                content = _content.AsSpan(firstOverrideStart, firstOverrideLength);
+            }
+            else
+            {
+                SkipEmptyAndComments();
+                if (_lineIndex >= _lineCount || IsDocMarker(GetLine(_lineIndex), "..."))
+                {
+                    break;
+                }
+
+                var line = GetLine(_lineIndex);
+                var currentIndent = CountIndent(line);
+                if (currentIndent < mapIndent)
+                {
+                    break;
+                }
+
+                if (currentIndent > mapIndent)
+                {
+                    throw new ChangeLogParseException("Unexpected indentation in YAML mapping.", _filePath, _lineIndex + 1);
+                }
+
+                content = line[currentIndent..];
             }
 
-            var line = _lines[_lineIndex];
-            var currentIndent = CountIndent(line);
-            if (currentIndent < mapIndent)
-            {
-                break;
-            }
-
-            if (currentIndent > mapIndent)
-            {
-                throw new ChangeLogParseException("Unexpected indentation in YAML mapping.", _filePath, _lineIndex + 1);
-            }
-
-            var content = line[currentIndent..];
             if (IsSequenceItem(content))
             {
                 break;
@@ -279,27 +422,29 @@ internal sealed class AotYamlParser
 
             if (!TrySplitMappingEntry(content, out var key, out var valueRaw, out var valueStartLine))
             {
-                throw new ChangeLogParseException($"Invalid YAML mapping entry: '{content}'.", _filePath, _lineIndex + 1);
+                throw new ChangeLogParseException($"Invalid YAML mapping entry: '{content.ToString()}'.", _filePath, _lineIndex + 1);
             }
 
             string? valAnchor = null;
-            if (TryExtractLeadingAnchor(valueRaw, out var aName, out var afterAnchor))
+            var trimmedValLead = valueRaw.TrimStart();
+            if (trimmedValLead.Length > 0 && trimmedValLead[0] == '&' && TryExtractLeadingAnchor(valueRaw, out var aSpan, out var afterAnchor))
             {
-                valAnchor = aName;
+                valAnchor = aSpan.ToString();
                 valueRaw = afterAnchor;
             }
 
             var strippedVal = StripInlineComment(valueRaw).Trim();
             StructuredNode valNode;
 
-            if (strippedVal.Length == 0)
+            if (strippedVal.IsEmpty)
             {
                 _lineIndex++;
                 SkipEmptyAndComments();
-                if (_lineIndex < _lines.Length)
+                if (_lineIndex < _lineCount)
                 {
-                    var nextIndent = CountIndent(_lines[_lineIndex]);
-                    var nextContent = _lines[_lineIndex][nextIndent..];
+                    var nextLine = GetLine(_lineIndex);
+                    var nextIndent = CountIndent(nextLine);
+                    var nextContent = nextLine[nextIndent..];
                     if (nextIndent > mapIndent || (nextIndent == mapIndent && IsSequenceItem(nextContent)))
                     {
                         valNode = ParseNodeAtIndent(nextIndent);
@@ -319,14 +464,9 @@ internal sealed class AotYamlParser
                 _lineIndex++;
                 valNode = StructuredNode.Scalar(ParseBlockScalar(mapIndent, folded, chomp, explicitIndent), valueStartLine);
             }
-            else if (strippedVal.StartsWith('[') || strippedVal.StartsWith('{'))
+            else if (strippedVal[0] is '[' or '{')
             {
                 valNode = ParseFlowValue(valueRaw.TrimStart(), valueStartLine);
-            }
-            else if (IsDoubleQuoted(strippedVal) || IsSingleQuoted(strippedVal))
-            {
-                valNode = ParseScalar(strippedVal, valueStartLine);
-                _lineIndex++;
             }
             else
             {
@@ -336,11 +476,11 @@ internal sealed class AotYamlParser
 
             if (valAnchor is not null)
             {
-                _anchors[valAnchor] = valNode;
+                SetAnchor(valAnchor, valNode);
             }
 
             // Handle YAML merge key: <<
-            if (key == "<<")
+            if (key.Length == 2 && key[0] == '<' && key[1] == '<')
             {
                 MergeInto(props, valNode);
             }
@@ -355,15 +495,15 @@ internal sealed class AotYamlParser
 
     private string ParseBlockScalar(int parentIndent, bool folded, char chomp, int? explicitIndent)
     {
-        var rawLines = new List<string>();
+        var rawSlices = new List<LineSlice>(8);
         var contentIndent = explicitIndent.HasValue ? parentIndent + explicitIndent.Value : -1;
 
-        while (_lineIndex < _lines.Length)
+        while (_lineIndex < _lineCount)
         {
-            var line = _lines[_lineIndex];
-            if (line.Length == 0 || AllSpaces(line))
+            var line = GetLine(_lineIndex);
+            if (line.IsEmpty || AllSpaces(line))
             {
-                rawLines.Add(string.Empty);
+                rawSlices.Add(new LineSlice(0, 0));
                 _lineIndex++;
                 continue;
             }
@@ -383,24 +523,33 @@ internal sealed class AotYamlParser
                 break;
             }
 
-            rawLines.Add(line.Length >= contentIndent ? line[contentIndent..] : string.Empty);
+            var slice = _lines[_lineIndex];
+            if (slice.Length >= contentIndent)
+            {
+                rawSlices.Add(new LineSlice(slice.Start + contentIndent, slice.Length - contentIndent));
+            }
+            else
+            {
+                rawSlices.Add(new LineSlice(0, 0));
+            }
+
             _lineIndex++;
         }
 
         // Count trailing empty lines
         var trailingEmpty = 0;
-        for (var i = rawLines.Count - 1; i >= 0 && rawLines[i].Length == 0; i--)
+        for (var i = rawSlices.Count - 1; i >= 0 && rawSlices[i].Length == 0; i--)
         {
             trailingEmpty++;
         }
 
-        var contentCount = rawLines.Count - trailingEmpty;
+        var contentCount = rawSlices.Count - trailingEmpty;
         if (contentCount <= 0)
         {
             return chomp == '+' ? new string('\n', trailingEmpty) : string.Empty;
         }
 
-        var sb = new StringBuilder();
+        var sb = GetReusableBuilder();
         if (!folded)
         {
             for (var i = 0; i < contentCount; i++)
@@ -410,18 +559,24 @@ internal sealed class AotYamlParser
                     sb.Append('\n');
                 }
 
-                sb.Append(rawLines[i]);
+                var s = rawSlices[i];
+                if (s.Length > 0)
+                {
+                    sb.Append(_content.AsSpan(s.Start, s.Length));
+                }
             }
         }
         else
         {
             for (var i = 0; i < contentCount; i++)
             {
-                var cur = rawLines[i];
+                var s = rawSlices[i];
+                var cur = s.Length > 0 ? _content.AsSpan(s.Start, s.Length) : default;
                 if (i > 0)
                 {
-                    var prev = rawLines[i - 1];
-                    if (prev.Length == 0 || cur.Length == 0)
+                    var ps = rawSlices[i - 1];
+                    var prev = ps.Length > 0 ? _content.AsSpan(ps.Start, ps.Length) : default;
+                    if (prev.IsEmpty || cur.IsEmpty)
                     {
                         sb.Append('\n');
                     }
@@ -459,14 +614,64 @@ internal sealed class AotYamlParser
         return sb.ToString();
     }
 
-    private StructuredNode ParseFlowValue(string firstLineRest, int lineNo)
+    private StructuredNode ParseFlowValue(ReadOnlySpan<char> firstLineRest, int lineNo)
     {
-        var sb = new StringBuilder();
-        sb.Append(firstLineRest);
         var depth = 0;
         var inSingle = false;
         var inDouble = false;
         var escaped = false;
+
+        // Fast path: single-line flow value (common case)
+        for (var i = 0; i < firstLineRest.Length; i++)
+        {
+            var c = firstLineRest[i];
+            if (escaped)
+            {
+                escaped = false;
+                continue;
+            }
+
+            if (inDouble)
+            {
+                if (c == '\\') escaped = true;
+                else if (c == '"') inDouble = false;
+                continue;
+            }
+
+            if (inSingle)
+            {
+                if (c == '\'')
+                {
+                    if (i + 1 < firstLineRest.Length && firstLineRest[i + 1] == '\'') i++;
+                    else inSingle = false;
+                }
+
+                continue;
+            }
+
+            if (c == '#') break;
+            if (c == '"') inDouble = true;
+            else if (c == '\'') inSingle = true;
+            else if (c is '[' or '{') depth++;
+            else if (c is ']' or '}')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    _lineIndex++;
+                    var cursor = 0;
+                    return ParseFlowNode(firstLineRest[..(i + 1)], ref cursor, lineNo);
+                }
+            }
+        }
+
+        // Slow path: multiline flow collection
+        var sb = GetReusableBuilder();
+        sb.Append(firstLineRest);
+        depth = 0;
+        inSingle = false;
+        inDouble = false;
+        escaped = false;
         var pos = 0;
 
         while (true)
@@ -501,7 +706,6 @@ internal sealed class AotYamlParser
 
                 if (c == '#')
                 {
-                    // Skip comment until newline
                     var nl = text.IndexOf('\n', pos);
                     if (nl < 0)
                     {
@@ -522,25 +726,24 @@ internal sealed class AotYamlParser
                     if (depth == 0)
                     {
                         _lineIndex++;
-                        var flowSlice = text[..(pos + 1)];
                         var cursor = 0;
-                        return ParseFlowNode(flowSlice, ref cursor, lineNo);
+                        return ParseFlowNode(text.AsSpan(0, pos + 1), ref cursor, lineNo);
                     }
                 }
             }
 
             _lineIndex++;
-            if (_lineIndex >= _lines.Length)
+            if (_lineIndex >= _lineCount)
             {
                 throw new ChangeLogParseException("Unterminated YAML flow collection.", _filePath, lineNo);
             }
 
             sb.Append('\n');
-            sb.Append(_lines[_lineIndex]);
+            sb.Append(GetLine(_lineIndex));
         }
     }
 
-    private StructuredNode ParseFlowNode(string s, ref int pos, int lineNo)
+    private StructuredNode ParseFlowNode(ReadOnlySpan<char> s, ref int pos, int lineNo)
     {
         SkipFlowWsAndComments(s, ref pos);
         if (pos >= s.Length)
@@ -557,9 +760,9 @@ internal sealed class AotYamlParser
                 pos++;
             }
 
-            var anchorName = s[start..pos];
+            var anchorName = s[start..pos].ToString();
             var target = ParseFlowNode(s, ref pos, lineNo);
-            _anchors[anchorName] = target;
+            SetAnchor(anchorName, target);
             return target;
         }
 
@@ -641,7 +844,7 @@ internal sealed class AotYamlParser
                 }
                 else
                 {
-                    SetOrAdd(props, key, value);
+                    SetOrAdd(props, InternKey(key.AsSpan()), value);
                 }
 
                 SkipFlowWsAndComments(s, ref pos);
@@ -664,7 +867,7 @@ internal sealed class AotYamlParser
         return ParseFlowScalar(s, ref pos, stopAtColon: false, lineNo);
     }
 
-    private StructuredNode ParseFlowScalar(string s, ref int pos, bool stopAtColon, int lineNo)
+    private StructuredNode ParseFlowScalar(ReadOnlySpan<char> s, ref int pos, bool stopAtColon, int lineNo)
     {
         SkipFlowWsAndComments(s, ref pos);
         if (pos >= s.Length)
@@ -705,17 +908,18 @@ internal sealed class AotYamlParser
         return ParseScalar(token, lineNo);
     }
 
-    private StructuredNode ParseScalar(string token, int lineNo)
+    private StructuredNode ParseScalar(ReadOnlySpan<char> token, int lineNo)
     {
-        if (token.Length == 0)
+        if (token.IsEmpty)
         {
             return StructuredNode.NullNode;
         }
 
-        if (token[0] == '*')
+        var first = token[0];
+        if (first == '*')
         {
-            var aliasName = token[1..].Trim();
-            if (_anchors.TryGetValue(aliasName, out var target))
+            var aliasName = token[1..].Trim().ToString();
+            if (_anchors is not null && _anchors.TryGetValue(aliasName, out var target))
             {
                 return target;
             }
@@ -723,47 +927,81 @@ internal sealed class AotYamlParser
             throw new ChangeLogParseException($"Unknown YAML alias '*{aliasName}'.", _filePath, lineNo);
         }
 
-        if (token[0] == '"')
+        if (first == '"')
         {
             var idx = 0;
             var val = ReadDoubleQuoted(token, ref idx, lineNo);
             return StructuredNode.Scalar(val, lineNo);
         }
 
-        if (token[0] == '\'')
+        if (first == '\'')
         {
             var idx = 0;
             var val = ReadSingleQuoted(token, ref idx, lineNo);
             return StructuredNode.Scalar(val, lineNo);
         }
 
-        if (token is "null" or "Null" or "NULL" or "~")
+        if (first == '~' && token.Length == 1)
         {
             return StructuredNode.NullNode;
         }
 
-        if (token is "true" or "True" or "TRUE")
+        if (token.Length == 4)
         {
-            return StructuredNode.Boolean(true, lineNo);
+            if (token.Equals("true", StringComparison.Ordinal) ||
+                token.Equals("True", StringComparison.Ordinal) ||
+                token.Equals("TRUE", StringComparison.Ordinal))
+            {
+                return StructuredNode.TrueNode;
+            }
+
+            if (token.Equals("null", StringComparison.Ordinal) ||
+                token.Equals("Null", StringComparison.Ordinal) ||
+                token.Equals("NULL", StringComparison.Ordinal))
+            {
+                return StructuredNode.NullNode;
+            }
+        }
+        else if (token.Length == 5)
+        {
+            if (token.Equals("false", StringComparison.Ordinal) ||
+                token.Equals("False", StringComparison.Ordinal) ||
+                token.Equals("FALSE", StringComparison.Ordinal))
+            {
+                return StructuredNode.FalseNode;
+            }
         }
 
-        if (token is "false" or "False" or "FALSE")
+        if ((char.IsAsciiDigit(first) || first is '-' or '+' or '.') && LooksLikeNumber(token))
         {
-            return StructuredNode.Boolean(false, lineNo);
+            return StructuredNode.Number(token.ToString(), lineNo);
         }
 
-        if (LooksLikeNumber(token))
-        {
-            return StructuredNode.Number(token, lineNo);
-        }
-
-        return StructuredNode.Scalar(token, lineNo);
+        return StructuredNode.Scalar(token.ToString(), lineNo);
     }
 
-    private string ReadDoubleQuoted(string s, ref int pos, int lineNo)
+    private string ReadDoubleQuoted(ReadOnlySpan<char> s, ref int pos, int lineNo)
     {
         pos++; // skip opening "
-        var sb = new StringBuilder();
+        var start = pos;
+        var rel = s[pos..].IndexOfAny('"', '\\');
+        if (rel < 0)
+        {
+            throw new ChangeLogParseException("Unterminated double-quoted YAML string.", _filePath, lineNo);
+        }
+
+        var hit = pos + rel;
+        if (s[hit] == '"')
+        {
+            // Fast path: no backslash escapes
+            pos = hit + 1;
+            return hit == start ? string.Empty : s[start..hit].ToString();
+        }
+
+        var sb = GetReusableBuilder();
+        sb.Append(s[start..hit]);
+        pos = hit;
+
         while (pos < s.Length)
         {
             var c = s[pos++];
@@ -788,7 +1026,7 @@ internal sealed class AotYamlParser
                     case 'f': sb.Append('\f'); break;
                     case ' ': sb.Append(' '); break;
                     case 'u' when pos + 4 <= s.Length:
-                        if (ushort.TryParse(s.AsSpan(pos, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var code))
+                        if (ushort.TryParse(s.Slice(pos, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var code))
                         {
                             sb.Append((char)code);
                             pos += 4;
@@ -796,7 +1034,7 @@ internal sealed class AotYamlParser
 
                         break;
                     case 'x' when pos + 2 <= s.Length:
-                        if (byte.TryParse(s.AsSpan(pos, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var b))
+                        if (byte.TryParse(s.Slice(pos, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var b))
                         {
                             sb.Append((char)b);
                             pos += 2;
@@ -817,10 +1055,28 @@ internal sealed class AotYamlParser
         throw new ChangeLogParseException("Unterminated double-quoted YAML string.", _filePath, lineNo);
     }
 
-    private string ReadSingleQuoted(string s, ref int pos, int lineNo)
+    private string ReadSingleQuoted(ReadOnlySpan<char> s, ref int pos, int lineNo)
     {
         pos++; // skip opening '
-        var sb = new StringBuilder();
+        var start = pos;
+        var rel = s[pos..].IndexOf('\'');
+        if (rel < 0)
+        {
+            throw new ChangeLogParseException("Unterminated single-quoted YAML string.", _filePath, lineNo);
+        }
+
+        var hit = pos + rel;
+        if (hit + 1 >= s.Length || s[hit + 1] != '\'')
+        {
+            // Fast path: no escaped ''
+            pos = hit + 1;
+            return hit == start ? string.Empty : s[start..hit].ToString();
+        }
+
+        var sb = GetReusableBuilder();
+        sb.Append(s[start..hit]);
+        pos = hit;
+
         while (pos < s.Length)
         {
             var c = s[pos++];
@@ -845,33 +1101,40 @@ internal sealed class AotYamlParser
         throw new ChangeLogParseException("Unterminated single-quoted YAML string.", _filePath, lineNo);
     }
 
-    private bool TrySplitMappingEntry(string content, out string key, out string valueRaw, out int lineNo)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static string InternKey(ReadOnlySpan<char> key) =>
+        CommonKeysLookup.TryGetValue(key, out var canonical) ? canonical : key.ToString();
+
+    private bool TrySplitMappingEntry(ReadOnlySpan<char> content, out string key, out ReadOnlySpan<char> valueRaw, out int lineNo)
     {
         key = string.Empty;
-        valueRaw = string.Empty;
+        valueRaw = default;
         lineNo = _lineIndex + 1;
 
-        if (content.Length == 0)
+        if (content.IsEmpty)
         {
             return false;
         }
 
         int colonIdx;
-        if (content[0] == '"')
+        var first = content[0];
+        if (first == '"')
         {
             var pos = 0;
-            key = ReadDoubleQuoted(content, ref pos, lineNo);
+            var rawKey = ReadDoubleQuoted(content, ref pos, lineNo);
             while (pos < content.Length && content[pos] is ' ' or '\t') pos++;
             if (pos >= content.Length || content[pos] != ':') return false;
             colonIdx = pos;
+            key = InternKey(rawKey.AsSpan());
         }
-        else if (content[0] == '\'')
+        else if (first == '\'')
         {
             var pos = 0;
-            key = ReadSingleQuoted(content, ref pos, lineNo);
+            var rawKey = ReadSingleQuoted(content, ref pos, lineNo);
             while (pos < content.Length && content[pos] is ' ' or '\t') pos++;
             if (pos >= content.Length || content[pos] != ':') return false;
             colonIdx = pos;
+            key = InternKey(rawKey.AsSpan());
         }
         else
         {
@@ -881,20 +1144,32 @@ internal sealed class AotYamlParser
                 return false;
             }
 
-            key = content[..colonIdx].Trim();
+            key = InternKey(content[..colonIdx].Trim());
         }
 
-        valueRaw = colonIdx + 1 < content.Length ? content[(colonIdx + 1)..] : string.Empty;
+        valueRaw = colonIdx + 1 < content.Length ? content[(colonIdx + 1)..] : default;
         return true;
     }
 
-    private static int FindPlainMappingColon(string content)
+    private static int FindPlainMappingColon(ReadOnlySpan<char> content)
     {
+        var rel = content.IndexOfAny(MappingColonSpecials);
+        if (rel < 0)
+        {
+            return -1;
+        }
+
+        // Fast path: first special char is ':' followed by space, tab, or EOL
+        if (content[rel] == ':' && (rel + 1 >= content.Length || content[rel + 1] is ' ' or '\t'))
+        {
+            return rel;
+        }
+
         var inSingle = false;
         var inDouble = false;
         var escaped = false;
 
-        for (var i = 0; i < content.Length; i++)
+        for (var i = rel; i < content.Length; i++)
         {
             var c = content[i];
             if (escaped)
@@ -932,13 +1207,13 @@ internal sealed class AotYamlParser
         return -1;
     }
 
-    private static bool TryExtractLeadingAnchor(string raw, out string anchorName, out string rest)
+    private static bool TryExtractLeadingAnchor(ReadOnlySpan<char> raw, out ReadOnlySpan<char> anchorName, out ReadOnlySpan<char> rest)
     {
-        anchorName = string.Empty;
-        rest = raw;
         var trimmed = raw.TrimStart();
-        if (trimmed.Length == 0 || trimmed[0] != '&')
+        if (trimmed.IsEmpty || trimmed[0] != '&')
         {
+            anchorName = default;
+            rest = raw;
             return false;
         }
 
@@ -950,6 +1225,8 @@ internal sealed class AotYamlParser
 
         if (idx == 1)
         {
+            anchorName = default;
+            rest = raw;
             return false;
         }
 
@@ -958,13 +1235,13 @@ internal sealed class AotYamlParser
         return true;
     }
 
-    private static bool IsBlockScalarHeader(string token, out bool folded, out char chomp, out int? explicitIndent)
+    private static bool IsBlockScalarHeader(ReadOnlySpan<char> token, out bool folded, out char chomp, out int? explicitIndent)
     {
         folded = false;
         chomp = ' '; // clip
         explicitIndent = null;
 
-        if (token.Length == 0 || (token[0] != '|' && token[0] != '>'))
+        if (token.IsEmpty || (token[0] != '|' && token[0] != '>'))
         {
             return false;
         }
@@ -991,13 +1268,19 @@ internal sealed class AotYamlParser
         return true;
     }
 
-    private static string StripInlineComment(string raw)
+    private static ReadOnlySpan<char> StripInlineComment(ReadOnlySpan<char> raw)
     {
+        var rel = raw.IndexOfAny(CommentOrQuoteChars);
+        if (rel < 0)
+        {
+            return raw;
+        }
+
         var inSingle = false;
         var inDouble = false;
         var escaped = false;
 
-        for (var i = 0; i < raw.Length; i++)
+        for (var i = rel; i < raw.Length; i++)
         {
             var c = raw[i];
             if (escaped)
@@ -1035,7 +1318,7 @@ internal sealed class AotYamlParser
         return raw;
     }
 
-    private static void SkipFlowWsAndComments(string s, ref int pos)
+    private static void SkipFlowWsAndComments(ReadOnlySpan<char> s, ref int pos)
     {
         while (pos < s.Length)
         {
@@ -1056,10 +1339,10 @@ internal sealed class AotYamlParser
 
     private void SkipEmptyAndComments()
     {
-        while (_lineIndex < _lines.Length)
+        while (_lineIndex < _lineCount)
         {
-            var trimmed = _lines[_lineIndex].TrimStart();
-            if (trimmed.Length == 0 || trimmed[0] == '#')
+            var trimmed = GetLine(_lineIndex).TrimStart();
+            if (trimmed.IsEmpty || trimmed[0] == '#')
             {
                 _lineIndex++;
                 continue;
@@ -1071,10 +1354,10 @@ internal sealed class AotYamlParser
 
     private void SkipEmptyCommentsAndDirectives()
     {
-        while (_lineIndex < _lines.Length)
+        while (_lineIndex < _lineCount)
         {
-            var trimmed = _lines[_lineIndex].TrimStart();
-            if (trimmed.Length == 0 || trimmed[0] == '#' || trimmed[0] == '%')
+            var trimmed = GetLine(_lineIndex).TrimStart();
+            if (trimmed.IsEmpty || trimmed[0] == '#' || trimmed[0] == '%')
             {
                 _lineIndex++;
                 continue;
@@ -1084,19 +1367,24 @@ internal sealed class AotYamlParser
         }
     }
 
-    private static bool IsDocMarker(string line, string marker)
+    private static bool IsDocMarker(ReadOnlySpan<char> line, ReadOnlySpan<char> marker)
     {
+        if (line.Length < 3 || line[0] != marker[0])
+        {
+            return false;
+        }
+
         var trimmed = line.TrimEnd();
-        return trimmed == marker || (trimmed.StartsWith(marker, StringComparison.Ordinal) && trimmed.Length > marker.Length && char.IsWhiteSpace(trimmed[marker.Length]));
+        return trimmed.Equals(marker, StringComparison.Ordinal) ||
+               (trimmed.StartsWith(marker, StringComparison.Ordinal) && trimmed.Length > marker.Length && char.IsWhiteSpace(trimmed[marker.Length]));
     }
 
-    private static bool IsSequenceItem(string content) =>
-        content == "-" || (content.Length > 1 && content[0] == '-' && content[1] is ' ' or '\t');
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsSequenceItem(ReadOnlySpan<char> content) =>
+        content.Length > 0 && content[0] == '-' && (content.Length == 1 || content[1] is ' ' or '\t');
 
-    private static bool IsDoubleQuoted(string s) => s.Length >= 2 && s[0] == '"' && s[^1] == '"';
-    private static bool IsSingleQuoted(string s) => s.Length >= 2 && s[0] == '\'' && s[^1] == '\'';
-
-    private static int CountIndent(string line)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CountIndent(ReadOnlySpan<char> line)
     {
         var count = 0;
         while (count < line.Length && line[count] == ' ')
@@ -1107,7 +1395,8 @@ internal sealed class AotYamlParser
         return count;
     }
 
-    private static int CountLeadingSpaces(string text)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int CountLeadingSpaces(ReadOnlySpan<char> text)
     {
         var count = 0;
         while (count < text.Length && text[count] is ' ' or '\t')
@@ -1118,17 +1407,17 @@ internal sealed class AotYamlParser
         return count;
     }
 
-    private static bool AllSpaces(string text)
+    private static bool AllSpaces(ReadOnlySpan<char> text)
     {
-        foreach (var c in text)
+        for (var i = 0; i < text.Length; i++)
         {
-            if (c is not ' ' and not '\t') return false;
+            if (text[i] is not ' ' and not '\t') return false;
         }
 
         return true;
     }
 
-    private static bool LooksLikeNumber(string s) =>
+    private static bool LooksLikeNumber(ReadOnlySpan<char> s) =>
         long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out _) ||
         double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out _);
 
@@ -1136,9 +1425,21 @@ internal sealed class AotYamlParser
     {
         if (source.Kind == StructuredNodeKind.Object && source.Properties is not null)
         {
-            foreach (var kvp in source.Properties)
+            var srcProps = source.Properties;
+            for (var i = 0; i < srcProps.Count; i++)
             {
-                if (!target.Any(p => string.Equals(p.Key, kvp.Key, StringComparison.Ordinal)))
+                var kvp = srcProps[i];
+                var exists = false;
+                for (var j = 0; j < target.Count; j++)
+                {
+                    if (ReferenceEquals(target[j].Key, kvp.Key) || string.Equals(target[j].Key, kvp.Key, StringComparison.Ordinal))
+                    {
+                        exists = true;
+                        break;
+                    }
+                }
+
+                if (!exists)
                 {
                     target.Add(kvp);
                 }
@@ -1146,9 +1447,10 @@ internal sealed class AotYamlParser
         }
         else if (source.Kind == StructuredNodeKind.Array && source.Items is not null)
         {
-            foreach (var item in source.Items)
+            var srcItems = source.Items;
+            for (var i = 0; i < srcItems.Count; i++)
             {
-                MergeInto(target, item);
+                MergeInto(target, srcItems[i]);
             }
         }
     }
@@ -1157,7 +1459,8 @@ internal sealed class AotYamlParser
     {
         for (var i = 0; i < target.Count; i++)
         {
-            if (string.Equals(target[i].Key, key, StringComparison.Ordinal))
+            var existingKey = target[i].Key;
+            if (ReferenceEquals(existingKey, key) || string.Equals(existingKey, key, StringComparison.Ordinal))
             {
                 target[i] = new KeyValuePair<string, StructuredNode>(key, value);
                 return;

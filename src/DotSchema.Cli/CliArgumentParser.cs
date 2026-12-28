@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Text;
 using DotSchema.Core.Abstractions;
@@ -10,7 +11,7 @@ public sealed class CliArgumentParser
 {
     private const string DefaultsFileKey = "defaults-file";
 
-    private static readonly HashSet<string> BooleanFlags = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly FrozenSet<string> BooleanFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
     {
         "strict",
         "dry-run",
@@ -18,9 +19,13 @@ public sealed class CliArgumentParser
         "force",
         "help",
         "version"
-    };
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly Dictionary<string, string> FlagAliases = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly FrozenDictionary<string, string> FlagAliases = BuildFlagAliases();
+    private static readonly FrozenDictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> FlagAliasesSpan =
+        FlagAliases.GetAlternateLookup<ReadOnlySpan<char>>();
+
+    private static FrozenDictionary<string, string> BuildFlagAliases() => new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
         // Connection & core config
         ["url"] = "url",
@@ -184,7 +189,7 @@ public sealed class CliArgumentParser
         ["projectDir"] = "project-dir",
         ["help"] = "help",
         ["version"] = "version"
-    };
+    }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     private static readonly string[] PropertyPrefixes =
     [
@@ -217,7 +222,7 @@ public sealed class CliArgumentParser
     public CliOptions Parse(IReadOnlyList<string> args)
     {
         var cliValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var cliProperties = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string>? cliProperties = null;
         var positionals = new List<string>();
         string? rawCommand = null;
         var stopFlagParsing = false;
@@ -254,10 +259,10 @@ public sealed class CliArgumentParser
 
             if (token.StartsWith("-D", StringComparison.Ordinal))
             {
-                string assignment;
+                ReadOnlySpan<char> assignment;
                 if (token.Length > 2)
                 {
-                    assignment = token[2..];
+                    assignment = token.AsSpan(2);
                 }
                 else
                 {
@@ -265,24 +270,24 @@ public sealed class CliArgumentParser
                     {
                         throw new ConfigurationException("Option '-D' requires a 'key=value' argument.");
                     }
-                    assignment = args[++i];
+                    assignment = args[++i].AsSpan();
                 }
 
-                ParsePropertyAssignment(assignment, cliProperties, "-D");
+                ParsePropertyAssignment(assignment, cliProperties ??= new Dictionary<string, string>(StringComparer.Ordinal), "-D");
                 continue;
             }
 
             if (token.StartsWith("--", StringComparison.Ordinal))
             {
-                var body = token[2..];
+                var body = token.AsSpan(2);
                 var eqIndex = body.IndexOf('=');
-                string rawKey;
+                ReadOnlySpan<char> rawKey;
                 string? inlineValue = null;
 
                 if (eqIndex >= 0)
                 {
                     rawKey = body[..eqIndex];
-                    inlineValue = body[(eqIndex + 1)..];
+                    inlineValue = token[(2 + eqIndex + 1)..];
                 }
                 else
                 {
@@ -291,17 +296,21 @@ public sealed class CliArgumentParser
 
                 if (IsChangeLogPropertyFlag(rawKey))
                 {
-                    var assignment = inlineValue;
-                    if (assignment is null)
+                    ReadOnlySpan<char> assignment;
+                    if (inlineValue is not null)
+                    {
+                        assignment = inlineValue.AsSpan();
+                    }
+                    else
                     {
                         if (i + 1 >= args.Count)
                         {
                             throw new ConfigurationException($"Option '--{rawKey}' requires a 'key=value' argument.");
                         }
-                        assignment = args[++i];
+                        assignment = args[++i].AsSpan();
                     }
 
-                    ParsePropertyAssignment(assignment, cliProperties, $"--{rawKey}");
+                    ParsePropertyAssignment(assignment, cliProperties ??= new Dictionary<string, string>(StringComparer.Ordinal), $"--{rawKey}");
                     continue;
                 }
 
@@ -351,17 +360,17 @@ public sealed class CliArgumentParser
         }
 
         // Layer 1: Extract environment variables (LIQUIBASE_* lowest, DOTSCHEMA_* overrides)
-        var envValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var envProperties = new Dictionary<string, string>(StringComparer.Ordinal);
-        LoadEnvironmentVariables(envValues, envProperties);
+        Dictionary<string, string>? envValues = null;
+        Dictionary<string, string>? envProperties = null;
+        LoadEnvironmentVariables(ref envValues, ref envProperties);
 
         // Layer 2: Resolve defaults file path (CLI > env > auto-discovery dotschema.properties / liquibase.properties)
         var explicitDefaultsFile =
             GetValue(cliValues, DefaultsFileKey) ??
             GetValue(envValues, DefaultsFileKey);
 
-        var defaultsValues = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var defaultsProperties = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string>? defaultsValues = null;
+        Dictionary<string, string>? defaultsProperties = null;
         string? resolvedDefaultsFile = null;
 
         if (!string.IsNullOrWhiteSpace(explicitDefaultsFile))
@@ -371,7 +380,7 @@ public sealed class CliArgumentParser
             {
                 throw new ConfigurationException($"Defaults file not found: '{resolvedDefaultsFile}'.");
             }
-            LoadPropertiesFile(resolvedDefaultsFile, defaultsValues, defaultsProperties);
+            LoadPropertiesFile(resolvedDefaultsFile, ref defaultsValues, ref defaultsProperties);
         }
         else
         {
@@ -380,30 +389,46 @@ public sealed class CliArgumentParser
             if (_fileExists(dotSchemaProps))
             {
                 resolvedDefaultsFile = dotSchemaProps;
-                LoadPropertiesFile(resolvedDefaultsFile, defaultsValues, defaultsProperties);
+                LoadPropertiesFile(resolvedDefaultsFile, ref defaultsValues, ref defaultsProperties);
             }
             else if (_fileExists(liquibaseProps))
             {
                 resolvedDefaultsFile = liquibaseProps;
-                LoadPropertiesFile(resolvedDefaultsFile, defaultsValues, defaultsProperties);
+                LoadPropertiesFile(resolvedDefaultsFile, ref defaultsValues, ref defaultsProperties);
             }
         }
 
         // Layer 3: Merge with strict precedence: CLI > env > defaults file
-        var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        MergeInto(defaultsValues, merged);
-        MergeInto(envValues, merged);
-        MergeInto(cliValues, merged);
+        var merged = cliValues;
+        if (defaultsValues is not null || envValues is not null)
+        {
+            merged = new Dictionary<string, string>(
+                (defaultsValues?.Count ?? 0) + (envValues?.Count ?? 0) + cliValues.Count,
+                StringComparer.OrdinalIgnoreCase);
+            MergeInto(defaultsValues, merged);
+            MergeInto(envValues, merged);
+            MergeInto(cliValues, merged);
+        }
 
-        var mergedProperties = new Dictionary<string, string>(StringComparer.Ordinal);
-        MergeInto(defaultsProperties, mergedProperties);
-        MergeInto(envProperties, mergedProperties);
-        MergeInto(cliProperties, mergedProperties);
+        Dictionary<string, string> mergedProperties;
+        if (defaultsProperties is null && envProperties is null)
+        {
+            mergedProperties = cliProperties ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        }
+        else
+        {
+            mergedProperties = new Dictionary<string, string>(
+                (defaultsProperties?.Count ?? 0) + (envProperties?.Count ?? 0) + (cliProperties?.Count ?? 0),
+                StringComparer.Ordinal);
+            MergeInto(defaultsProperties, mergedProperties);
+            MergeInto(envProperties, mergedProperties);
+            MergeInto(cliProperties, mergedProperties);
+        }
 
         // Resolve command & subcommand
         string? canonicalCommand = null;
         string? subCommand = null;
-        var remainingPositionals = positionals;
+        IReadOnlyList<string> remainingPositionals = positionals;
 
         if (rawCommand is not null)
         {
@@ -425,7 +450,7 @@ public sealed class CliArgumentParser
                     if (IsRecognizedSubCommand(canonicalCommand, candidate))
                     {
                         subCommand = candidate.ToLowerInvariant();
-                        remainingPositionals = positionals.GetRange(1, positionals.Count - 1);
+                        remainingPositionals = positionals.Count == 1 ? [] : positionals.GetRange(1, positionals.Count - 1);
                     }
                 }
             }
@@ -530,7 +555,7 @@ public sealed class CliArgumentParser
         }
     }
 
-    private static bool IsChangeLogPropertyFlag(string rawKey)
+    private static bool IsChangeLogPropertyFlag(ReadOnlySpan<char> rawKey)
     {
         return rawKey.Equals("changelog-property", StringComparison.OrdinalIgnoreCase)
             || rawKey.Equals("changeLogProperty", StringComparison.OrdinalIgnoreCase)
@@ -538,7 +563,7 @@ public sealed class CliArgumentParser
             || rawKey.Equals("parameter", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static void ParsePropertyAssignment(string assignment, Dictionary<string, string> target, string flagName)
+    private static void ParsePropertyAssignment(ReadOnlySpan<char> assignment, Dictionary<string, string> target, string flagName)
     {
         var eq = assignment.IndexOf('=');
         if (eq <= 0)
@@ -553,17 +578,38 @@ public sealed class CliArgumentParser
             throw new ConfigurationException($"Option '{flagName}' requires a non-empty property key.");
         }
 
-        target[key] = value;
+        target[key.ToString()] = value.ToString();
     }
 
-    private static bool TryCanonicalizeFlag(string rawKey, out string canonicalKey)
+    private static bool TryCanonicalizeFlag(ReadOnlySpan<char> rawKey, out string canonicalKey)
     {
-        if (FlagAliases.TryGetValue(rawKey, out canonicalKey!))
+        if (FlagAliasesSpan.TryGetValue(rawKey, out canonicalKey!))
         {
             return true;
         }
 
-        // Normalize underscore or dotted forms to kebab-case for lookup
+        if (!NeedsKebabNormalization(rawKey))
+        {
+            canonicalKey = string.Empty;
+            return false;
+        }
+
+        // Normalize underscore, dotted, or camelCase forms to kebab-case for lookup
+        if (rawKey.Length <= 128)
+        {
+            Span<char> buffer = stackalloc char[rawKey.Length + 8];
+            if (TryNormalizeKeyToKebab(rawKey, buffer, out var written))
+            {
+                if (FlagAliasesSpan.TryGetValue(buffer[..written], out canonicalKey!))
+                {
+                    return true;
+                }
+
+                canonicalKey = string.Empty;
+                return false;
+            }
+        }
+
         var normalized = NormalizeKeyToKebab(rawKey);
         if (FlagAliases.TryGetValue(normalized, out canonicalKey!))
         {
@@ -574,20 +620,40 @@ public sealed class CliArgumentParser
         return false;
     }
 
-    private void LoadEnvironmentVariables(
-        Dictionary<string, string> envValues,
-        Dictionary<string, string> envProperties)
+    private static bool NeedsKebabNormalization(ReadOnlySpan<char> rawKey)
     {
+        for (var i = 0; i < rawKey.Length; i++)
+        {
+            var c = rawKey[i];
+            if (c is '_' or '.' || (i > 0 && char.IsUpper(c) && char.IsLower(rawKey[i - 1])))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void LoadEnvironmentVariables(
+        ref Dictionary<string, string>? envValues,
+        ref Dictionary<string, string>? envProperties)
+    {
+        if (_environmentVariables.Count == 0)
+        {
+            return;
+        }
+
         // Process LIQUIBASE_* first so DOTSCHEMA_* always wins regardless of enumeration order.
-        ApplyEnvPrefix("LIQUIBASE_", envValues, envProperties);
-        ApplyEnvPrefix("DOTSCHEMA_", envValues, envProperties);
+        ApplyEnvPrefix("LIQUIBASE_", ref envValues, ref envProperties);
+        ApplyEnvPrefix("DOTSCHEMA_", ref envValues, ref envProperties);
     }
 
     private void ApplyEnvPrefix(
         string prefix,
-        Dictionary<string, string> envValues,
-        Dictionary<string, string> envProperties)
+        ref Dictionary<string, string>? envValues,
+        ref Dictionary<string, string>? envProperties)
     {
+        Span<char> kebabBuffer = stackalloc char[128];
         foreach (var kvp in _environmentVariables)
         {
             if (!kvp.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
@@ -595,7 +661,7 @@ public sealed class CliArgumentParser
                 continue;
             }
 
-            var rest = kvp.Key[prefix.Length..];
+            var rest = kvp.Key.AsSpan(prefix.Length);
             if (rest.StartsWith("COMMAND_", StringComparison.OrdinalIgnoreCase))
             {
                 rest = rest["COMMAND_".Length..];
@@ -603,33 +669,47 @@ public sealed class CliArgumentParser
 
             if (TryExtractEnvPropertyKey(rest, out var propKey))
             {
-                envProperties[propKey] = kvp.Value;
+                (envProperties ??= new Dictionary<string, string>(StringComparer.Ordinal))[propKey] = kvp.Value;
                 continue;
             }
 
-            var kebab = rest.Replace('_', '-').ToLowerInvariant();
-            if (TryCanonicalizeFlag(kebab, out var canonicalKey))
+            bool matched;
+            string canonicalKey;
+            if (rest.Length <= kebabBuffer.Length)
             {
-                envValues[canonicalKey] = kvp.Value;
+                var kebab = kebabBuffer[..rest.Length];
+                for (var i = 0; i < rest.Length; i++)
+                {
+                    var c = rest[i];
+                    kebab[i] = c == '_' ? '-' : c;
+                }
+
+                matched = TryCanonicalizeFlag(kebab, out canonicalKey);
+            }
+            else
+            {
+                matched = TryCanonicalizeFlag(rest.ToString().Replace('_', '-').AsSpan(), out canonicalKey);
+            }
+
+            if (matched)
+            {
+                (envValues ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase))[canonicalKey] = kvp.Value;
             }
         }
     }
 
-    private static bool TryExtractEnvPropertyKey(string envSuffix, out string propertyKey)
+    private static bool TryExtractEnvPropertyKey(ReadOnlySpan<char> envSuffix, out string propertyKey)
     {
-        ReadOnlySpan<string> envPropPrefixes =
-        [
-            "CHANGELOG_PROPERTY_",
-            "PARAMETER_"
-        ];
-
-        foreach (var p in envPropPrefixes)
+        if (envSuffix.StartsWith("CHANGELOG_PROPERTY_", StringComparison.OrdinalIgnoreCase) && envSuffix.Length > "CHANGELOG_PROPERTY_".Length)
         {
-            if (envSuffix.StartsWith(p, StringComparison.OrdinalIgnoreCase) && envSuffix.Length > p.Length)
-            {
-                propertyKey = envSuffix[p.Length..];
-                return true;
-            }
+            propertyKey = envSuffix["CHANGELOG_PROPERTY_".Length..].ToString();
+            return true;
+        }
+
+        if (envSuffix.StartsWith("PARAMETER_", StringComparison.OrdinalIgnoreCase) && envSuffix.Length > "PARAMETER_".Length)
+        {
+            propertyKey = envSuffix["PARAMETER_".Length..].ToString();
+            return true;
         }
 
         propertyKey = string.Empty;
@@ -638,8 +718,8 @@ public sealed class CliArgumentParser
 
     private void LoadPropertiesFile(
         string filePath,
-        Dictionary<string, string> targetValues,
-        Dictionary<string, string> targetProperties)
+        ref Dictionary<string, string>? targetValues,
+        ref Dictionary<string, string>? targetProperties)
     {
         string content;
         try
@@ -654,7 +734,7 @@ public sealed class CliArgumentParser
         var parsed = _propertiesParser.Parse(content);
         foreach (var kvp in parsed)
         {
-            var key = kvp.Key.Trim();
+            var key = kvp.Key.AsSpan().Trim();
             if (key.Length == 0)
             {
                 continue;
@@ -671,24 +751,24 @@ public sealed class CliArgumentParser
 
             if (TryExtractPropertyKey(key, out var propKey))
             {
-                targetProperties[propKey] = kvp.Value;
+                (targetProperties ??= new Dictionary<string, string>(StringComparer.Ordinal))[propKey] = kvp.Value;
                 continue;
             }
 
             if (TryCanonicalizeFlag(key, out var canonicalKey))
             {
-                targetValues[canonicalKey] = kvp.Value;
+                (targetValues ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase))[canonicalKey] = kvp.Value;
             }
         }
     }
 
-    private static bool TryExtractPropertyKey(string rawKey, out string propertyKey)
+    private static bool TryExtractPropertyKey(ReadOnlySpan<char> rawKey, out string propertyKey)
     {
         foreach (var prefix in PropertyPrefixes)
         {
             if (rawKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && rawKey.Length > prefix.Length)
             {
-                propertyKey = rawKey[prefix.Length..];
+                propertyKey = rawKey[prefix.Length..].ToString();
                 return true;
             }
         }
@@ -697,7 +777,41 @@ public sealed class CliArgumentParser
         return false;
     }
 
-    private static string NormalizeKeyToKebab(string rawKey)
+    private static bool TryNormalizeKeyToKebab(ReadOnlySpan<char> rawKey, Span<char> destination, out int written)
+    {
+        written = 0;
+        for (var i = 0; i < rawKey.Length; i++)
+        {
+            var c = rawKey[i];
+            if (c is '_' or '.')
+            {
+                if (written > 0 && destination[written - 1] != '-')
+                {
+                    if (written >= destination.Length) return false;
+                    destination[written++] = '-';
+                }
+            }
+            else if (char.IsUpper(c))
+            {
+                if (i > 0 && written > 0 && destination[written - 1] != '-' && char.IsLower(rawKey[i - 1]))
+                {
+                    if (written >= destination.Length) return false;
+                    destination[written++] = '-';
+                }
+                if (written >= destination.Length) return false;
+                destination[written++] = char.ToLowerInvariant(c);
+            }
+            else
+            {
+                if (written >= destination.Length) return false;
+                destination[written++] = char.ToLowerInvariant(c);
+            }
+        }
+
+        return true;
+    }
+
+    private static string NormalizeKeyToKebab(ReadOnlySpan<char> rawKey)
     {
         var sb = new StringBuilder(rawKey.Length + 4);
         for (var i = 0; i < rawKey.Length; i++)
@@ -727,17 +841,22 @@ public sealed class CliArgumentParser
         return sb.ToString();
     }
 
-    private static void MergeInto(Dictionary<string, string> source, Dictionary<string, string> destination)
+    private static void MergeInto(Dictionary<string, string>? source, Dictionary<string, string> destination)
     {
+        if (source is null || source.Count == 0)
+        {
+            return;
+        }
+
         foreach (var kvp in source)
         {
             destination[kvp.Key] = kvp.Value;
         }
     }
 
-    private static string? GetValue(Dictionary<string, string> values, string key)
+    private static string? GetValue(Dictionary<string, string>? values, string key)
     {
-        return values.TryGetValue(key, out var value) ? value : null;
+        return values is not null && values.TryGetValue(key, out var value) ? value : null;
     }
 
     private static bool ParseOptionalBool(Dictionary<string, string> values, string key)
@@ -752,12 +871,24 @@ public sealed class CliArgumentParser
             return b;
         }
 
-        return raw.Trim().ToLowerInvariant() switch
+        var trimmed = raw.AsSpan().Trim();
+        if (trimmed.Equals("1", StringComparison.Ordinal)
+            || trimmed.Equals("yes", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("y", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("on", StringComparison.OrdinalIgnoreCase))
         {
-            "1" or "yes" or "y" or "on" => true,
-            "0" or "no" or "n" or "off" => false,
-            _ => throw new ConfigurationException($"Invalid boolean value '{raw}' for '{flagName}'.")
-        };
+            return true;
+        }
+
+        if (trimmed.Equals("0", StringComparison.Ordinal)
+            || trimmed.Equals("no", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("n", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("off", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        throw new ConfigurationException($"Invalid boolean value '{raw}' for '{flagName}'.");
     }
 
     private static int? ParseOptionalInt(Dictionary<string, string> values, string key)

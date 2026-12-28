@@ -96,6 +96,68 @@ public sealed class ChecksumTests
     }
 
     [Fact]
+    public void ComputeChangeSetChecksum_CachesOnRepeatAndResetsOnWithCopy()
+    {
+        var cs = new ChangeSet
+        {
+            Id = "cache-1",
+            Author = "alice",
+            Comment = "initial",
+            Changes = [new SqlChange { Sql = "SELECT 1;\r\nSELECT 2;\rSELECT 3;" }]
+        };
+
+        var cold = CanonicalChecksumCalculator.ComputeChangeSetChecksum(cs);
+        var repeat = CanonicalChecksumCalculator.ComputeChangeSetChecksum(cs);
+
+        Assert.StartsWith("9:", cold, StringComparison.Ordinal);
+        Assert.Equal(34, cold.Length);
+        Assert.Equal(cold, repeat);
+        Assert.Same(cold, repeat); // served from CachedChecksum
+
+        // Record `with` copy constructor resets CachedChecksum
+        var copiedSameContent = cs with { Comment = "x" };
+        var recomputed = CanonicalChecksumCalculator.ComputeChangeSetChecksum(copiedSameContent);
+        Assert.Equal(cold, recomputed);
+        Assert.NotSame(cold, recomputed);
+
+        // Mutating Changes produces a new checksum instead of inheriting a stale cache
+        var copiedDifferentChanges = cs with { Changes = [new SqlChange { Sql = "SELECT 99;" }] };
+        var mutatedHash = CanonicalChecksumCalculator.ComputeChangeSetChecksum(copiedDifferentChanges);
+        Assert.NotEqual(cold, mutatedHash);
+    }
+
+    [Fact]
+    public void ComputeChecksum_MatchesHashCanonicalAcrossTypesAndUnicode()
+    {
+        var change = new CreateTableChange
+        {
+            TableName = "t_café",
+            Remarks = "line1\r\nline2\rline3\n\t\"quoted\"\\slash",
+            Columns =
+            [
+                new ColumnConfig
+                {
+                    Name = "id",
+                    Type = "BIGINT",
+                    StartWith = 100L,
+                    Position = 1,
+                    AutoIncrement = true,
+                    Constraints = new ConstraintsConfig { PrimaryKey = true, Nullable = false }
+                }
+            ]
+        };
+
+        Assert.Equal(
+            CanonicalChecksumCalculator.HashCanonical(change.CanonicalSerialize()),
+            CanonicalChecksumCalculator.ComputeChangeChecksum(change));
+
+        const string sql = "  SELECT 'café'\r\n  FROM t\r  WHERE x = 1;  ";
+        Assert.Equal(
+            CanonicalChecksumCalculator.HashCanonical(CanonicalWriter.NormalizeSql(sql)),
+            CanonicalChecksumCalculator.ComputeRawSqlChecksum(sql));
+    }
+
+    [Fact]
     public void ValidCheckSumMatcher_HandlesExactAnyWildcardAndCleared()
     {
         const string computed = "9:0123456789abcdef0123456789abcdef";

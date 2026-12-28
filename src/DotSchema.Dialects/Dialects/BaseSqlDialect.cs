@@ -37,6 +37,73 @@ public abstract class BaseSqlDialect : IDatabaseDialect
     protected virtual bool SupportsAlterColumnSetNotNull => true;
     protected virtual bool SupportsDropIndexOnTable => false;
 
+    public virtual bool SupportsSavepoints => false;
+    public virtual string GenerateSavepointSql(string savepointName) => $"SAVEPOINT {savepointName}";
+    public virtual string GenerateReleaseSavepointSql(string savepointName) => $"RELEASE SAVEPOINT {savepointName}";
+    public virtual string GenerateRollbackToSavepointSql(string savepointName) => $"ROLLBACK TO SAVEPOINT {savepointName}";
+    public virtual int MaxBatchInsertRows => 1;
+    public virtual bool SupportsNativeUpsert => false;
+
+    public virtual string? GenerateUpsertSql(
+        string qualifiedTable,
+        IReadOnlyList<string> allQuotedColumns,
+        IReadOnlyList<string> pkQuotedColumns,
+        IReadOnlyList<string> updateQuotedColumns,
+        IReadOnlyList<string> valuePlaceholders) => null;
+
+    protected static void AppendJoined(StringBuilder sb, IReadOnlyList<string> items)
+    {
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(", ");
+            }
+
+            sb.Append(items[i]);
+        }
+    }
+
+    protected static string BuildOnConflictUpsertSql(
+        string qualifiedTable,
+        IReadOnlyList<string> allQuotedColumns,
+        IReadOnlyList<string> pkQuotedColumns,
+        IReadOnlyList<string> updateQuotedColumns,
+        IReadOnlyList<string> valuePlaceholders)
+    {
+        var sb = new StringBuilder(128 + qualifiedTable.Length);
+        sb.Append("INSERT INTO ");
+        sb.Append(qualifiedTable);
+        sb.Append(" (");
+        AppendJoined(sb, allQuotedColumns);
+        sb.Append(") VALUES (");
+        AppendJoined(sb, valuePlaceholders);
+        sb.Append(") ON CONFLICT (");
+        AppendJoined(sb, pkQuotedColumns);
+        if (updateQuotedColumns.Count == 0)
+        {
+            sb.Append(") DO NOTHING");
+        }
+        else
+        {
+            sb.Append(") DO UPDATE SET ");
+            for (var i = 0; i < updateQuotedColumns.Count; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(", ");
+                }
+
+                var col = updateQuotedColumns[i];
+                sb.Append(col);
+                sb.Append(" = EXCLUDED.");
+                sb.Append(col);
+            }
+        }
+
+        return sb.ToString();
+    }
+
     public virtual string GetCurrentTimestampExpression() => "CURRENT_TIMESTAMP";
     public virtual string GetCurrentUserQuery() => "SELECT CURRENT_USER";
 
@@ -68,8 +135,10 @@ public abstract class BaseSqlDialect : IDatabaseDialect
             return identifier;
         }
 
-        var escaped = identifier.Replace(IdentifierQuoteEnd, IdentifierQuoteEscape, StringComparison.Ordinal);
-        return $"{IdentifierQuoteStart}{escaped}{IdentifierQuoteEnd}";
+        var escaped = identifier.IndexOf(IdentifierQuoteEnd, StringComparison.Ordinal) < 0
+            ? identifier
+            : identifier.Replace(IdentifierQuoteEnd, IdentifierQuoteEscape, StringComparison.Ordinal);
+        return string.Concat(IdentifierQuoteStart, escaped, IdentifierQuoteEnd);
     }
 
     public virtual string FormatTableName(
@@ -78,23 +147,19 @@ public abstract class BaseSqlDialect : IDatabaseDialect
         string tableName,
         ObjectQuotingStrategy strategy = ObjectQuotingStrategy.Legacy)
     {
-        var parts = new List<string>(3);
-
-        if (SupportsSchemas)
+        var quotedTable = QuoteIdentifier(tableName, strategy);
+        if (!SupportsSchemas || string.IsNullOrWhiteSpace(schemaName))
         {
-            if (!string.IsNullOrWhiteSpace(catalogName) && !string.IsNullOrWhiteSpace(schemaName))
-            {
-                parts.Add(QuoteIdentifier(catalogName, strategy));
-            }
-
-            if (!string.IsNullOrWhiteSpace(schemaName))
-            {
-                parts.Add(QuoteIdentifier(schemaName, strategy));
-            }
+            return quotedTable;
         }
 
-        parts.Add(QuoteIdentifier(tableName, strategy));
-        return string.Join('.', parts);
+        var quotedSchema = QuoteIdentifier(schemaName, strategy);
+        if (string.IsNullOrWhiteSpace(catalogName))
+        {
+            return string.Concat(quotedSchema, ".", quotedTable);
+        }
+
+        return string.Concat(QuoteIdentifier(catalogName, strategy), ".", quotedSchema, ".", quotedTable);
     }
 
     protected string FormatQualifiedObject(

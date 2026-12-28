@@ -5,6 +5,8 @@
     <AssemblyName>dotschema</AssemblyName>
     <PublishAot>true</PublishAot>
     <TrimMode>full</TrimMode>
+    <OptimizationPreference>Speed</OptimizationPreference>
+    <StripSymbols>true</StripSymbols>
     <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>
 

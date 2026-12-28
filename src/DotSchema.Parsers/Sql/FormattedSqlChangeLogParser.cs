@@ -23,14 +23,14 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
 
     public DatabaseChangeLog Parse(string filePath, string content, PropertySubstitutor? properties = null)
     {
-        var normalized = (content ?? string.Empty).Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
-        if (normalized.Length > 0 && normalized[0] == '\uFEFF')
+        var span = (content ?? string.Empty).AsSpan();
+        var pos = 0;
+        if (span.Length > 0 && span[0] == '\uFEFF')
         {
-            normalized = normalized[1..];
+            pos = 1;
         }
 
-        var lines = normalized.Split('\n');
-        if (lines.Length == 0 || !IsFormattedSqlHeader(lines[0]))
+        if (!TryReadNextLine(span, ref pos, out var firstLine) || !IsFormattedSqlHeader(firstLine))
         {
             throw new ChangeLogParseException(
                 "Formatted SQL file must begin with '--liquibase formatted sql'.",
@@ -39,17 +39,24 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
         }
 
         string? fileLogicalPath = null;
-        var changeLogProperties = new List<PropertyDefinition>();
-        var changeSets = new List<ChangeSet>();
-        var includes = new List<IncludeDirective>();
+        List<PropertyDefinition>? changeLogProperties = null;
+        var estimatedChangeSets = Math.Clamp((span.Length - pos) / 256, 4, 500_000);
+        var changeSets = new List<ChangeSet>(estimatedChangeSets);
+        List<IncludeDirective>? includes = null;
 
-        ChangeSetBuilder? current = null;
+        // Reusable StringBuilders shared across the entire parse
+        var sqlBuilder = new StringBuilder(256);
+        var commentBuilder = new StringBuilder(64);
+        var rollbackBuilder = new StringBuilder(128);
+
+        var current = new ChangeSetBuilder(sqlBuilder, commentBuilder, rollbackBuilder);
+        var hasCurrent = false;
         var ignoreNextLines = 0;
+        var lineNumber = 1;
 
-        for (var i = 1; i < lines.Length; i++)
+        while (TryReadNextLine(span, ref pos, out var rawLine))
         {
-            var rawLine = lines[i];
-            var trimmed = rawLine.TrimStart();
+            lineNumber++;
 
             if (ignoreNextLines > 0)
             {
@@ -57,128 +64,190 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
                 continue;
             }
 
-            if (TryMatchDirective(trimmed, "changeset", out var changeSetRest))
+            var trimmed = (rawLine.Length > 0 && (rawLine[0] == ' ' || rawLine[0] == '\t')) ? rawLine.TrimStart() : rawLine;
+
+            if (trimmed.Length >= 2 && trimmed[0] == '-' && trimmed[1] == '-')
             {
-                if (current is not null)
+                var afterDashes = trimmed[2..];
+                if (afterDashes.Length > 0 && (afterDashes[0] == ' ' || afterDashes[0] == '\t'))
                 {
-                    changeSets.Add(current.Build(filePath, fileLogicalPath));
+                    afterDashes = afterDashes.TrimStart();
                 }
 
-                current = ParseChangeSetHeader(changeSetRest, filePath, i + 1, properties, out var headerIgnoreLines);
-                ignoreNextLines = headerIgnoreLines;
-                continue;
-            }
+                if (afterDashes.Length > 0 && (afterDashes[0] | 0x20) == 'c' && TryMatchKeyword(afterDashes, "changeset", out var changeSetRest))
+                {
+                    if (hasCurrent)
+                    {
+                        changeSets.Add(current.Build(filePath, fileLogicalPath));
+                    }
 
-            if (current is null)
-            {
-                if (TryMatchDirective(trimmed, "logicalFilePath", out var lfpRest))
-                {
-                    fileLogicalPath = Substitute(lfpRest.TrimStart(':').Trim(), properties);
+                    current.Reset();
+                    ParseChangeSetHeader(changeSetRest, current, filePath, lineNumber, properties, out var headerIgnoreLines);
+                    hasCurrent = true;
+                    ignoreNextLines = headerIgnoreLines;
+                    continue;
                 }
-                else if (TryMatchDirective(trimmed, "property", out var propRest))
+
+                if (!hasCurrent)
                 {
-                    var attrs = ParseAttributes(propRest);
-                    changeLogProperties.Add(new PropertyDefinition
+                    if (TryMatchKeyword(afterDashes, "logicalFilePath", out var lfpRest))
                     {
-                        Name = GetAttr(attrs, "name", properties),
-                        Value = GetAttr(attrs, "value", properties),
-                        File = GetAttr(attrs, "file", properties),
-                        Dbms = GetAttr(attrs, "dbms", properties),
-                        Context = GetAttr(attrs, "context", properties) ?? GetAttr(attrs, "contextFilter", properties),
-                        Labels = GetAttr(attrs, "labels", properties),
-                        Global = ParseBool(GetAttr(attrs, "global", properties), true)
-                    });
-                }
-                else if (TryMatchDirective(trimmed, "include", out var incRest))
-                {
-                    var attrs = ParseAttributes(incRest);
-                    var incFile = GetAttr(attrs, "file", properties);
-                    if (!string.IsNullOrEmpty(incFile))
+                        fileLogicalPath = Substitute(lfpRest.TrimStart(':').Trim(), properties);
+                    }
+                    else if (TryMatchKeyword(afterDashes, "property", out var propRest))
                     {
-                        includes.Add(new IncludeDirective
+                        var attrs = ParseAttributes(propRest);
+                        (changeLogProperties ??= []).Add(new PropertyDefinition
                         {
-                            File = incFile,
-                            RelativeToChangelogFile = ParseBool(GetAttr(attrs, "relativeToChangelogFile", properties), false),
-                            Context = GetAttr(attrs, "contextFilter", properties) ?? GetAttr(attrs, "context", properties),
-                            Labels = GetAttr(attrs, "labels", properties),
+                            Name = GetAttr(attrs, "name", properties),
+                            Value = GetAttr(attrs, "value", properties),
+                            File = GetAttr(attrs, "file", properties),
                             Dbms = GetAttr(attrs, "dbms", properties),
-                            LogicalFilePath = GetAttr(attrs, "logicalFilePath", properties),
-                            ErrorIfMissing = ParseBool(GetAttr(attrs, "errorIfMissing", properties), true)
+                            Context = GetAttr(attrs, "context", properties) ?? GetAttr(attrs, "contextFilter", properties),
+                            Labels = GetAttr(attrs, "labels", properties),
+                            Global = ParseBool(GetAttr(attrs, "global", properties), true)
                         });
                     }
-                }
-                else if (TryMatchDirective(trimmed, "ignoreLines", out var ilRest))
-                {
-                    if (int.TryParse(ilRest.TrimStart(':').Trim(), out var skip) && skip > 0)
+                    else if (TryMatchKeyword(afterDashes, "include", out var incRest))
                     {
-                        ignoreNextLines = skip;
+                        var attrs = ParseAttributes(incRest);
+                        var incFile = GetAttr(attrs, "file", properties);
+                        if (!string.IsNullOrEmpty(incFile))
+                        {
+                            (includes ??= []).Add(new IncludeDirective
+                            {
+                                File = incFile,
+                                RelativeToChangelogFile = ParseBool(GetAttr(attrs, "relativeToChangelogFile", properties), false),
+                                Context = GetAttr(attrs, "contextFilter", properties) ?? GetAttr(attrs, "context", properties),
+                                Labels = GetAttr(attrs, "labels", properties),
+                                Dbms = GetAttr(attrs, "dbms", properties),
+                                LogicalFilePath = GetAttr(attrs, "logicalFilePath", properties),
+                                ErrorIfMissing = ParseBool(GetAttr(attrs, "errorIfMissing", properties), true)
+                            });
+                        }
+                    }
+                    else if (TryMatchKeyword(afterDashes, "ignoreLines", out var ilRest))
+                    {
+                        if (int.TryParse(ilRest.TrimStart(':').Trim(), out var skip) && skip > 0)
+                        {
+                            ignoreNextLines = skip;
+                        }
+                    }
+
+                    continue;
+                }
+
+                // Inside a changeset: dispatch directive keywords on lowercased first char
+                if (afterDashes.Length > 0)
+                {
+                    switch (afterDashes[0] | 0x20)
+                    {
+                        case 'c':
+                            if (TryMatchKeyword(afterDashes, "comment", out var commentRest))
+                            {
+                                var commentSpan = commentRest.TrimStart(':').Trim();
+                                if (!commentSpan.IsEmpty)
+                                {
+                                    if (properties is not null)
+                                    {
+                                        current.AppendComment(properties.Substitute(commentSpan.ToString()) ?? string.Empty);
+                                    }
+                                    else
+                                    {
+                                        current.AppendCommentSpan(commentSpan);
+                                    }
+                                }
+
+                                continue;
+                            }
+
+                            break;
+                        case 'v':
+                            if (TryMatchKeyword(afterDashes, "validCheckSum", out var vcsRest))
+                            {
+                                var vcs = Substitute(vcsRest.TrimStart(':').Trim(), properties);
+                                if (!string.IsNullOrEmpty(vcs))
+                                {
+                                    current.AddValidCheckSum(vcs);
+                                }
+
+                                continue;
+                            }
+
+                            break;
+                        case 'i':
+                            if (TryMatchKeyword(afterDashes, "ignoreLines", out var csIgnoreRest))
+                            {
+                                if (int.TryParse(csIgnoreRest.TrimStart(':').Trim(), out var skip) && skip > 0)
+                                {
+                                    ignoreNextLines = skip;
+                                }
+
+                                continue;
+                            }
+
+                            break;
+                        case 'p':
+                            if (TryMatchKeyword(afterDashes, "preconditions", out var preHeaderRest))
+                            {
+                                current.EnsurePreconditionSet(ParseAttributes(preHeaderRest), properties);
+                                continue;
+                            }
+
+                            if (TryMatchPreconditionKeyword(afterDashes, out var preName, out var preBody))
+                            {
+                                current.EnsurePreconditionSet(null, properties);
+                                var precondition = ParsePreconditionDirective(preName.ToString(), preBody, filePath, lineNumber, properties);
+                                current.AddPrecondition(precondition);
+                                continue;
+                            }
+
+                            break;
+                        case 'r':
+                            if (TryMatchKeyword(afterDashes, "rollback-sql-file", out var rbFileRest) ||
+                                TryMatchKeyword(afterDashes, "rollbackSqlFile", out rbFileRest))
+                            {
+                                current.AddRollback(ParseRollbackSqlFile(rbFileRest, filePath, lineNumber, properties));
+                                continue;
+                            }
+
+                            if (TryMatchKeyword(afterDashes, "rollback", out var rbRest))
+                            {
+                                var rbSpan = rbRest.TrimStart(':').Trim();
+                                if (properties is not null)
+                                {
+                                    current.AppendRollbackLine(properties.Substitute(rbSpan.ToString()) ?? string.Empty);
+                                }
+                                else
+                                {
+                                    current.AppendRollbackLineSpan(rbSpan);
+                                }
+
+                                continue;
+                            }
+
+                            break;
                     }
                 }
-
-                continue;
             }
 
-            // Inside a changeset
-            if (TryMatchDirective(trimmed, "comment", out var commentRest))
+            if (!hasCurrent)
             {
-                var commentText = Substitute(commentRest.TrimStart(':').Trim(), properties) ?? string.Empty;
-                current.AppendComment(commentText);
-                continue;
-            }
-
-            if (TryMatchDirective(trimmed, "validCheckSum", out var vcsRest))
-            {
-                var vcs = Substitute(vcsRest.TrimStart(':').Trim(), properties);
-                if (!string.IsNullOrEmpty(vcs))
-                {
-                    current.ValidCheckSums.Add(vcs);
-                }
-
-                continue;
-            }
-
-            if (TryMatchDirective(trimmed, "ignoreLines", out var csIgnoreRest))
-            {
-                if (int.TryParse(csIgnoreRest.TrimStart(':').Trim(), out var skip) && skip > 0)
-                {
-                    ignoreNextLines = skip;
-                }
-
-                continue;
-            }
-
-            if (TryMatchDirective(trimmed, "preconditions", out var preHeaderRest))
-            {
-                current.EnsurePreconditionSet(ParseAttributes(preHeaderRest), properties);
-                continue;
-            }
-
-            if (TryMatchPreconditionDirective(trimmed, out var preName, out var preBody))
-            {
-                current.EnsurePreconditionSet(null, properties);
-                var precondition = ParsePreconditionDirective(preName, preBody, filePath, i + 1, properties);
-                current.Preconditions.Add(precondition);
-                continue;
-            }
-
-            if (TryMatchDirective(trimmed, "rollback-sql-file", out var rbFileRest) ||
-                TryMatchDirective(trimmed, "rollbackSqlFile", out rbFileRest))
-            {
-                current.Rollbacks.Add(ParseRollbackSqlFile(rbFileRest, filePath, i + 1, properties));
-                continue;
-            }
-
-            if (TryMatchDirective(trimmed, "rollback", out var rbRest))
-            {
-                current.AppendRollbackLine(Substitute(rbRest.TrimStart(':').Trim(), properties) ?? string.Empty);
                 continue;
             }
 
             // Regular SQL line
-            current.SqlLines.Add(Substitute(rawLine, properties) ?? string.Empty);
+            if (properties is not null)
+            {
+                current.AppendSqlLine(properties.Substitute(rawLine.ToString()) ?? string.Empty);
+            }
+            else
+            {
+                current.AppendSqlLineSpan(rawLine);
+            }
         }
 
-        if (current is not null)
+        if (hasCurrent)
         {
             changeSets.Add(current.Build(filePath, fileLogicalPath));
         }
@@ -188,16 +257,48 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
             FilePath = filePath,
             PhysicalFilePath = filePath,
             LogicalFilePath = fileLogicalPath,
-            Properties = changeLogProperties,
-            Includes = includes,
+            Properties = changeLogProperties ?? (IReadOnlyList<PropertyDefinition>)[],
+            Includes = includes ?? (IReadOnlyList<IncludeDirective>)[],
             ChangeSets = changeSets
         };
     }
 
-    private static bool IsFormattedSqlHeader(string firstLine)
+    private static bool TryReadNextLine(ReadOnlySpan<char> content, ref int pos, out ReadOnlySpan<char> line)
+    {
+        if (pos > content.Length)
+        {
+            line = default;
+            return false;
+        }
+
+        // Preserve Split('\n') semantics: trailing newline produces an empty final line, empty content has 1 empty line
+        var remaining = content[pos..];
+        var nl = remaining.IndexOfAny('\r', '\n');
+        if (nl < 0)
+        {
+            line = remaining;
+            pos = content.Length + 1;
+            return true;
+        }
+
+        line = remaining[..nl];
+        pos += nl;
+        if (content[pos] == '\r' && pos + 1 < content.Length && content[pos + 1] == '\n')
+        {
+            pos += 2;
+        }
+        else
+        {
+            pos += 1;
+        }
+
+        return true;
+    }
+
+    private static bool IsFormattedSqlHeader(ReadOnlySpan<char> firstLine)
     {
         var trimmed = firstLine.Trim();
-        if (!trimmed.StartsWith("--", StringComparison.Ordinal))
+        if (trimmed.Length < 2 || trimmed[0] != '-' || trimmed[1] != '-')
         {
             return false;
         }
@@ -206,83 +307,305 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
         return rest.StartsWith("liquibase formatted sql", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static ChangeSetBuilder ParseChangeSetHeader(
-        string rest,
+    private static void ParseChangeSetHeader(
+        ReadOnlySpan<char> rest,
+        ChangeSetBuilder builder,
         string filePath,
         int lineNo,
         PropertySubstitutor? props,
         out int ignoreLines)
     {
         ignoreLines = 0;
-        var tokens = Tokenize(rest.Trim());
-        if (tokens.Count == 0)
+        var span = rest.Trim();
+        var cursor = 0;
+
+        if (!TryReadNextToken(span, ref cursor, out var authorIdSpan, out var authorIdOwned))
         {
             throw new ChangeLogParseException("Invalid --changeset directive: missing 'author:id'.", filePath, lineNo);
         }
 
-        var authorId = tokens[0];
+        var authorId = authorIdOwned.IsEmpty ? authorIdSpan : authorIdOwned;
         var colonIdx = authorId.IndexOf(':');
         if (colonIdx <= 0 || colonIdx == authorId.Length - 1)
         {
             throw new ChangeLogParseException(
-                $"Invalid --changeset identifier '{authorId}'. Expected 'author:id'.",
+                $"Invalid --changeset identifier '{authorId.ToString()}'. Expected 'author:id'.",
                 filePath,
                 lineNo);
         }
 
-        var author = Substitute(authorId[..colonIdx], props) ?? string.Empty;
-        var id = Substitute(authorId[(colonIdx + 1)..], props) ?? string.Empty;
+        builder.Author = Substitute(authorId[..colonIdx], props) ?? string.Empty;
+        builder.Id = Substitute(authorId[(colonIdx + 1)..], props) ?? string.Empty;
 
-        var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        for (var i = 1; i < tokens.Count; i++)
+        while (TryReadNextToken(span, ref cursor, out var tokenSpan, out var tokenOwned))
         {
-            var token = tokens[i];
+            var token = tokenOwned.IsEmpty ? tokenSpan : tokenOwned;
             var eqColon = token.IndexOf(':');
-            if (eqColon > 0)
+            if (eqColon <= 0)
             {
-                var k = token[..eqColon].Trim();
-                var v = Unquote(token[(eqColon + 1)..].Trim());
-                attrs[k] = v;
+                continue;
+            }
+
+            var key = token[..eqColon].Trim();
+            if (key.IsEmpty)
+            {
+                continue;
+            }
+
+            var val = UnquoteSpan(token[(eqColon + 1)..].Trim());
+
+            switch (key[0] | 0x20)
+            {
+                case 'c':
+                    if (key.Equals("contextFilter", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.Context = Substitute(val, props);
+                    }
+                    else if (key.Equals("context", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.Context ??= Substitute(val, props);
+                    }
+                    else if (key.Equals("created", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.Created = Substitute(val, props);
+                    }
+
+                    break;
+                case 'l':
+                    if (key.Equals("labels", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.Labels = Substitute(val, props);
+                    }
+                    else if (key.Equals("logicalFilePath", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.LogicalFilePath = Substitute(val, props);
+                    }
+
+                    break;
+                case 'd':
+                    if (key.Equals("dbms", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.Dbms = Substitute(val, props);
+                    }
+
+                    break;
+                case 'r':
+                    if (key.Equals("runAlways", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.RunAlways = ParseBoolSpan(val, props, false);
+                    }
+                    else if (key.Equals("runOnChange", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.RunOnChange = ParseBoolSpan(val, props, false);
+                    }
+                    else if (key.Equals("runInTransaction", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.RunInTransaction = ParseBoolSpan(val, props, true);
+                    }
+                    else if (key.Equals("runOrder", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.RunOrder = props is not null
+                            ? ChangeModelMapper.ParseRunOrder(Substitute(val, props))
+                            : ChangeModelMapper.ParseRunOrderSpan(val);
+                    }
+                    else if (key.Equals("runWith", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.RunWith = Substitute(val, props);
+                    }
+
+                    break;
+                case 'f':
+                    if (key.Equals("failOnError", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.FailOnError = ParseBoolSpan(val, props, true);
+                    }
+
+                    break;
+                case 'i':
+                    if (key.Equals("ignore", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.Ignore = ParseBoolSpan(val, props, false);
+                    }
+                    else if (key.Equals("ignoreLines", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var ilSpan = props is not null ? (props.Substitute(val.ToString()) ?? string.Empty).AsSpan() : val;
+                        if (int.TryParse(ilSpan, out var parsedIgnore) && parsedIgnore > 0)
+                        {
+                            ignoreLines = parsedIgnore;
+                        }
+                    }
+
+                    break;
+                case 'o':
+                    if (key.Equals("onValidationFail", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.OnValidationFail = props is not null
+                            ? ChangeModelMapper.ParseOnValidationFail(Substitute(val, props))
+                            : ChangeModelMapper.ParseOnValidationFailSpan(val);
+                    }
+                    else if (key.Equals("objectQuotingStrategy", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var oqsText = Substitute(val, props);
+                        builder.ObjectQuotingStrategy = string.IsNullOrWhiteSpace(oqsText)
+                            ? null
+                            : ExecTypeExtensions.ParseObjectQuotingStrategy(oqsText);
+                    }
+
+                    break;
+                case 's':
+                    if (key.Equals("splitStatements", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.SplitStatements = ParseBoolSpan(val, props, true);
+                    }
+                    else if (key.Equals("stripComments", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.StripComments = ParseBoolSpan(val, props, false);
+                    }
+
+                    break;
+                case 'e':
+                    if (key.Equals("endDelimiter", StringComparison.OrdinalIgnoreCase))
+                    {
+                        builder.EndDelimiter = Substitute(val, props);
+                    }
+
+                    break;
+            }
+        }
+    }
+
+    private static bool TryReadNextToken(
+        ReadOnlySpan<char> input,
+        ref int pos,
+        out ReadOnlySpan<char> slice,
+        out ReadOnlySpan<char> unescaped)
+    {
+        unescaped = default;
+        while (pos < input.Length && char.IsWhiteSpace(input[pos]))
+        {
+            pos++;
+        }
+
+        if (pos >= input.Length)
+        {
+            slice = default;
+            return false;
+        }
+
+        var start = pos;
+        var inDouble = false;
+        var inSingle = false;
+        var hasEscape = false;
+
+        while (pos < input.Length)
+        {
+            var c = input[pos];
+            if (inDouble)
+            {
+                if (c == '\\' && pos + 1 < input.Length)
+                {
+                    hasEscape = true;
+                    pos += 2;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inDouble = false;
+                }
+
+                pos++;
+            }
+            else if (inSingle)
+            {
+                if (c == '\'')
+                {
+                    inSingle = false;
+                }
+
+                pos++;
+            }
+            else if (c == '"')
+            {
+                inDouble = true;
+                pos++;
+            }
+            else if (c == '\'')
+            {
+                inSingle = true;
+                pos++;
+            }
+            else if (char.IsWhiteSpace(c))
+            {
+                break;
+            }
+            else
+            {
+                pos++;
             }
         }
 
-        var ignoreLinesText = GetAttr(attrs, "ignoreLines", props);
-        if (!string.IsNullOrEmpty(ignoreLinesText) && int.TryParse(ignoreLinesText, out var parsedIgnore) && parsedIgnore > 0)
+        if (!hasEscape)
         {
-            ignoreLines = parsedIgnore;
+            slice = input[start..pos];
+            return true;
         }
 
-        var oqsText = GetAttr(attrs, "objectQuotingStrategy", props);
-        ObjectQuotingStrategy? oqs = string.IsNullOrWhiteSpace(oqsText)
-            ? null
-            : ExecTypeExtensions.ParseObjectQuotingStrategy(oqsText);
-
-        return new ChangeSetBuilder
+        // Slow path: unescape backslash sequences inside double quotes
+        var sb = new StringBuilder(pos - start);
+        inDouble = false;
+        inSingle = false;
+        for (var i = start; i < pos; i++)
         {
-            Id = id,
-            Author = author,
-            LogicalFilePath = GetAttr(attrs, "logicalFilePath", props),
-            Context = GetAttr(attrs, "contextFilter", props) ?? GetAttr(attrs, "context", props),
-            Labels = GetAttr(attrs, "labels", props),
-            Dbms = GetAttr(attrs, "dbms", props),
-            RunAlways = ParseBool(GetAttr(attrs, "runAlways", props), false),
-            RunOnChange = ParseBool(GetAttr(attrs, "runOnChange", props), false),
-            FailOnError = ParseBool(GetAttr(attrs, "failOnError", props), true),
-            RunInTransaction = ParseBool(GetAttr(attrs, "runInTransaction", props), true),
-            Ignore = ParseBool(GetAttr(attrs, "ignore", props), false),
-            OnValidationFail = ChangeModelMapper.ParseOnValidationFail(GetAttr(attrs, "onValidationFail", props)),
-            RunOrder = ChangeModelMapper.ParseRunOrder(GetAttr(attrs, "runOrder", props)),
-            ObjectQuotingStrategy = oqs,
-            Created = GetAttr(attrs, "created", props),
-            RunWith = GetAttr(attrs, "runWith", props),
-            SplitStatements = ParseBool(GetAttr(attrs, "splitStatements", props), true),
-            StripComments = ParseBool(GetAttr(attrs, "stripComments", props), false),
-            EndDelimiter = GetAttr(attrs, "endDelimiter", props)
-        };
+            var c = input[i];
+            if (inDouble)
+            {
+                if (c == '\\' && i + 1 < pos)
+                {
+                    sb.Append(input[i + 1]);
+                    i++;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    inDouble = false;
+                }
+
+                sb.Append(c);
+            }
+            else if (inSingle)
+            {
+                if (c == '\'')
+                {
+                    inSingle = false;
+                }
+
+                sb.Append(c);
+            }
+            else if (c == '"')
+            {
+                inDouble = true;
+                sb.Append(c);
+            }
+            else if (c == '\'')
+            {
+                inSingle = true;
+                sb.Append(c);
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        slice = default;
+        unescaped = sb.ToString().AsSpan();
+        return true;
     }
 
     private static RollbackDefinition ParseRollbackSqlFile(
-        string rest,
+        ReadOnlySpan<char> rest,
         string filePath,
         int lineNo,
         PropertySubstitutor? props)
@@ -314,7 +637,7 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
 
     private static PreconditionBase ParsePreconditionDirective(
         string directiveName,
-        string body,
+        ReadOnlySpan<char> body,
         string filePath,
         int lineNo,
         PropertySubstitutor? props)
@@ -323,22 +646,27 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
 
         if (normalized == "sqlcheck")
         {
-            var tokens = TokenizeWithRest(body.Trim(), out var remainder);
+            var trimmedBody = body.Trim();
+            var cursor = 0;
             string expectedResult = "1";
-            var sql = body.Trim();
+            var sql = trimmedBody.ToString();
 
-            if (tokens.Length > 0 && tokens[0].StartsWith("expectedResult:", StringComparison.OrdinalIgnoreCase))
+            if (TryReadNextToken(trimmedBody, ref cursor, out var tokSpan, out var tokOwned))
             {
-                expectedResult = Substitute(Unquote(tokens[0]["expectedResult:".Length..]), props) ?? string.Empty;
-                sql = Substitute(remainder.Trim(), props) ?? string.Empty;
-            }
-            else
-            {
-                var attrs = ParseAttributes(body);
-                var exp = GetAttr(attrs, "expectedResult", props);
-                if (exp is not null)
+                var firstToken = tokOwned.IsEmpty ? tokSpan : tokOwned;
+                if (firstToken.StartsWith("expectedResult:", StringComparison.OrdinalIgnoreCase))
                 {
-                    expectedResult = exp;
+                    expectedResult = Substitute(UnquoteSpan(firstToken["expectedResult:".Length..]), props) ?? string.Empty;
+                    sql = Substitute(trimmedBody[cursor..].Trim(), props) ?? string.Empty;
+                }
+                else
+                {
+                    var attrs = ParseAttributes(body);
+                    var exp = GetAttr(attrs, "expectedResult", props);
+                    if (exp is not null)
+                    {
+                        expectedResult = exp;
+                    }
                 }
             }
 
@@ -437,23 +765,17 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
         };
     }
 
-    private static bool TryMatchDirective(string trimmedLine, string directive, out string rest)
+    private static bool TryMatchKeyword(ReadOnlySpan<char> afterDashes, string directive, out ReadOnlySpan<char> rest)
     {
-        rest = string.Empty;
-        if (!trimmedLine.StartsWith("--", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        var afterDashes = trimmedLine[2..].TrimStart();
         if (!afterDashes.StartsWith(directive, StringComparison.OrdinalIgnoreCase))
         {
+            rest = default;
             return false;
         }
 
         if (afterDashes.Length == directive.Length)
         {
-            rest = string.Empty;
+            rest = default;
             return true;
         }
 
@@ -464,22 +786,20 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
             return true;
         }
 
+        rest = default;
         return false;
     }
 
-    private static bool TryMatchPreconditionDirective(string trimmedLine, out string preconditionName, out string body)
+    private static bool TryMatchPreconditionKeyword(
+        ReadOnlySpan<char> afterDashes,
+        out ReadOnlySpan<char> preconditionName,
+        out ReadOnlySpan<char> body)
     {
-        preconditionName = string.Empty;
-        body = string.Empty;
-        if (!trimmedLine.StartsWith("--", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        var afterDashes = trimmedLine[2..].TrimStart();
         const string prefix = "precondition-";
         if (!afterDashes.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
         {
+            preconditionName = default;
+            body = default;
             return false;
         }
 
@@ -492,24 +812,28 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
 
         if (sep == 0)
         {
+            preconditionName = default;
+            body = default;
             return false;
         }
 
         preconditionName = rest[..sep];
-        body = sep < rest.Length ? rest[sep..].TrimStart(':', ' ', '\t') : string.Empty;
+        body = sep < rest.Length ? rest[sep..].TrimStart(": \t") : default;
         return true;
     }
 
-    private static Dictionary<string, string> ParseAttributes(string text)
+    private static Dictionary<string, string> ParseAttributes(ReadOnlySpan<char> text)
     {
         var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var token in Tokenize(text))
+        var cursor = 0;
+        while (TryReadNextToken(text, ref cursor, out var tokSpan, out var tokOwned))
         {
+            var token = tokOwned.IsEmpty ? tokSpan : tokOwned;
             var colonIdx = token.IndexOf(':');
             if (colonIdx > 0)
             {
-                var k = token[..colonIdx].Trim();
-                var v = Unquote(token[(colonIdx + 1)..].Trim());
+                var k = token[..colonIdx].Trim().ToString();
+                var v = UnquoteSpan(token[(colonIdx + 1)..].Trim()).ToString();
                 attrs[k] = v;
             }
         }
@@ -517,129 +841,7 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
         return attrs;
     }
 
-    private static List<string> Tokenize(string input)
-    {
-        var tokens = new List<string>();
-        var i = 0;
-        while (i < input.Length)
-        {
-            while (i < input.Length && char.IsWhiteSpace(input[i])) i++;
-            if (i >= input.Length) break;
-
-            var sb = new StringBuilder();
-            var inDouble = false;
-            var inSingle = false;
-
-            while (i < input.Length)
-            {
-                var c = input[i];
-                if (inDouble)
-                {
-                    if (c == '\\' && i + 1 < input.Length)
-                    {
-                        sb.Append(input[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-
-                    if (c == '"') inDouble = false;
-                    sb.Append(c);
-                    i++;
-                }
-                else if (inSingle)
-                {
-                    if (c == '\'') inSingle = false;
-                    sb.Append(c);
-                    i++;
-                }
-                else if (c == '"')
-                {
-                    inDouble = true;
-                    sb.Append(c);
-                    i++;
-                }
-                else if (c == '\'')
-                {
-                    inSingle = true;
-                    sb.Append(c);
-                    i++;
-                }
-                else if (char.IsWhiteSpace(c))
-                {
-                    break;
-                }
-                else
-                {
-                    sb.Append(c);
-                    i++;
-                }
-            }
-
-            if (sb.Length > 0)
-            {
-                tokens.Add(sb.ToString());
-            }
-        }
-
-        return tokens;
-    }
-
-    private static string[] TokenizeWithRest(string input, out string rest)
-    {
-        var i = 0;
-        while (i < input.Length && char.IsWhiteSpace(input[i])) i++;
-        if (i >= input.Length)
-        {
-            rest = string.Empty;
-            return [];
-        }
-
-        var sb = new StringBuilder();
-        var inDouble = false;
-        var inSingle = false;
-        while (i < input.Length)
-        {
-            var c = input[i];
-            if (inDouble)
-            {
-                if (c == '"') inDouble = false;
-                sb.Append(c);
-                i++;
-            }
-            else if (inSingle)
-            {
-                if (c == '\'') inSingle = false;
-                sb.Append(c);
-                i++;
-            }
-            else if (c == '"')
-            {
-                inDouble = true;
-                sb.Append(c);
-                i++;
-            }
-            else if (c == '\'')
-            {
-                inSingle = true;
-                sb.Append(c);
-                i++;
-            }
-            else if (char.IsWhiteSpace(c))
-            {
-                break;
-            }
-            else
-            {
-                sb.Append(c);
-                i++;
-            }
-        }
-
-        rest = i < input.Length ? input[i..] : string.Empty;
-        return [sb.ToString()];
-    }
-
-    private static string Unquote(string value)
+    private static ReadOnlySpan<char> UnquoteSpan(ReadOnlySpan<char> value)
     {
         if (value.Length >= 2 &&
             ((value[0] == '"' && value[^1] == '"') || (value[0] == '\'' && value[^1] == '\'')))
@@ -660,38 +862,51 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
     private static bool ParseBool(string? value, bool defaultValue) =>
         StructuredNode.ParseBoolString(value) ?? defaultValue;
 
+    private static bool ParseBoolSpan(ReadOnlySpan<char> value, PropertySubstitutor? props, bool defaultValue)
+    {
+        if (props is not null)
+        {
+            return StructuredNode.ParseBoolString(props.Substitute(value.ToString())) ?? defaultValue;
+        }
+
+        return StructuredNode.ParseBoolSpan(value) ?? defaultValue;
+    }
+
     private static string? Substitute(string? value, PropertySubstitutor? props) =>
         props is not null ? props.Substitute(value) : value;
 
-    private sealed class ChangeSetBuilder
+    private static string Substitute(ReadOnlySpan<char> value, PropertySubstitutor? props) =>
+        props is not null ? (props.Substitute(value.ToString()) ?? string.Empty) : value.ToString();
+
+    private sealed class ChangeSetBuilder(StringBuilder sqlBuilder, StringBuilder commentBuilder, StringBuilder rollbackBuilder)
     {
-        public required string Id { get; init; }
-        public required string Author { get; init; }
-        public string? LogicalFilePath { get; init; }
-        public string? Context { get; init; }
-        public string? Labels { get; init; }
-        public string? Dbms { get; init; }
-        public bool RunAlways { get; init; }
-        public bool RunOnChange { get; init; }
-        public bool FailOnError { get; init; } = true;
-        public bool RunInTransaction { get; init; } = true;
-        public bool Ignore { get; init; }
-        public OnValidationFail OnValidationFail { get; init; } = OnValidationFail.Halt;
-        public RunOrder RunOrder { get; init; } = RunOrder.Default;
-        public ObjectQuotingStrategy? ObjectQuotingStrategy { get; init; }
-        public string? Created { get; init; }
-        public string? RunWith { get; init; }
-        public bool SplitStatements { get; init; } = true;
-        public bool StripComments { get; init; }
-        public string? EndDelimiter { get; init; }
+        public string Id = string.Empty;
+        public string Author = string.Empty;
+        public string? LogicalFilePath;
+        public string? Context;
+        public string? Labels;
+        public string? Dbms;
+        public bool RunAlways;
+        public bool RunOnChange;
+        public bool FailOnError = true;
+        public bool RunInTransaction = true;
+        public bool Ignore;
+        public OnValidationFail OnValidationFail = OnValidationFail.Halt;
+        public RunOrder RunOrder = RunOrder.Default;
+        public ObjectQuotingStrategy? ObjectQuotingStrategy;
+        public string? Created;
+        public string? RunWith;
+        public bool SplitStatements = true;
+        public bool StripComments;
+        public string? EndDelimiter;
 
-        public List<string> ValidCheckSums { get; } = [];
-        public List<PreconditionBase> Preconditions { get; } = [];
-        public List<string> SqlLines { get; } = [];
-        public List<RollbackDefinition> Rollbacks { get; } = [];
-
-        private readonly List<string> _comments = [];
-        private readonly List<string> _rollbackLines = [];
+        private List<string>? _validCheckSums;
+        private List<PreconditionBase>? _preconditions;
+        private List<RollbackDefinition>? _rollbacks;
+        private RollbackDefinition? _singleRollback;
+        private bool _hasSqlLine;
+        private bool _hasComment;
+        private bool _hasRollbackLine;
         private bool _hasPreconditionSet;
         private PreconditionOnFail _onFail = PreconditionOnFail.Halt;
         private PreconditionOnError _onError = PreconditionOnError.Halt;
@@ -701,20 +916,140 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
         private bool _hasRollbackDirective;
         private bool _rollbackExplicitEmpty;
 
+        public void Reset()
+        {
+            Id = string.Empty;
+            Author = string.Empty;
+            LogicalFilePath = null;
+            Context = null;
+            Labels = null;
+            Dbms = null;
+            RunAlways = false;
+            RunOnChange = false;
+            FailOnError = true;
+            RunInTransaction = true;
+            Ignore = false;
+            OnValidationFail = OnValidationFail.Halt;
+            RunOrder = RunOrder.Default;
+            ObjectQuotingStrategy = null;
+            Created = null;
+            RunWith = null;
+            SplitStatements = true;
+            StripComments = false;
+            EndDelimiter = null;
+
+            _validCheckSums = null;
+            _preconditions = null;
+            _rollbacks = null;
+            _singleRollback = null;
+            _hasSqlLine = false;
+            _hasComment = false;
+            _hasRollbackLine = false;
+            _hasPreconditionSet = false;
+            _onFail = PreconditionOnFail.Halt;
+            _onError = PreconditionOnError.Halt;
+            _onSqlOutput = PreconditionOnSqlOutput.Ignore;
+            _onFailMessage = null;
+            _onErrorMessage = null;
+            _hasRollbackDirective = false;
+            _rollbackExplicitEmpty = false;
+
+            sqlBuilder.Clear();
+            commentBuilder.Clear();
+            rollbackBuilder.Clear();
+        }
+
+        public void AddValidCheckSum(string vcs) => (_validCheckSums ??= []).Add(vcs);
+
+        public void AddPrecondition(PreconditionBase precondition) => (_preconditions ??= []).Add(precondition);
+
+        public void AddRollback(RollbackDefinition rb)
+        {
+            if (_rollbacks is not null)
+            {
+                _rollbacks.Add(rb);
+            }
+            else if (_singleRollback is null)
+            {
+                _singleRollback = rb;
+            }
+            else
+            {
+                _rollbacks = [_singleRollback, rb];
+                _singleRollback = null;
+            }
+        }
+
+        public void AppendSqlLine(string line)
+        {
+            if (_hasSqlLine)
+            {
+                sqlBuilder.Append('\n');
+            }
+            else
+            {
+                _hasSqlLine = true;
+            }
+
+            sqlBuilder.Append(line);
+        }
+
+        public void AppendSqlLineSpan(ReadOnlySpan<char> line)
+        {
+            if (_hasSqlLine)
+            {
+                sqlBuilder.Append('\n');
+            }
+            else
+            {
+                _hasSqlLine = true;
+            }
+
+            sqlBuilder.Append(line);
+        }
+
         public void AppendComment(string text)
         {
             if (text.Length > 0)
             {
-                _comments.Add(text);
+                if (_hasComment)
+                {
+                    commentBuilder.Append('\n');
+                }
+                else
+                {
+                    _hasComment = true;
+                }
+
+                commentBuilder.Append(text);
             }
         }
 
-        public void AppendRollbackLine(string line)
+        public void AppendCommentSpan(ReadOnlySpan<char> text)
+        {
+            if (!text.IsEmpty)
+            {
+                if (_hasComment)
+                {
+                    commentBuilder.Append('\n');
+                }
+                else
+                {
+                    _hasComment = true;
+                }
+
+                commentBuilder.Append(text);
+            }
+        }
+
+        public void AppendRollbackLine(string line) => AppendRollbackLineSpan(line.AsSpan());
+
+        public void AppendRollbackLineSpan(ReadOnlySpan<char> line)
         {
             _hasRollbackDirective = true;
-            if (line.Length == 0 || line.Equals("empty", StringComparison.OrdinalIgnoreCase))
+            if (line.IsEmpty || line.Equals("empty", StringComparison.OrdinalIgnoreCase))
             {
-                if (_rollbackLines.Count == 0)
+                if (!_hasRollbackLine)
                 {
                     _rollbackExplicitEmpty = true;
                 }
@@ -723,7 +1058,16 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
             }
 
             _rollbackExplicitEmpty = false;
-            _rollbackLines.Add(line);
+            if (_hasRollbackLine)
+            {
+                rollbackBuilder.Append('\n');
+            }
+            else
+            {
+                _hasRollbackLine = true;
+            }
+
+            rollbackBuilder.Append(line);
         }
 
         public void EnsurePreconditionSet(Dictionary<string, string>? attrs, PropertySubstitutor? props)
@@ -762,38 +1106,49 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
 
         public ChangeSet Build(string filePath, string? fileLogicalPath)
         {
-            var sqlText = string.Join('\n', SqlLines).Trim();
-            var changes = new List<ChangeBase>();
-            if (sqlText.Length > 0)
+            IReadOnlyList<ChangeBase> changes = [];
+            if (_hasSqlLine && sqlBuilder.Length > 0)
             {
-                changes.Add(new SqlChange
+                var sqlText = TrimStringBuilder(sqlBuilder);
+                if (sqlText.Length > 0)
                 {
-                    Sql = sqlText,
-                    Dbms = Dbms,
-                    SplitStatements = SplitStatements,
-                    StripComments = StripComments,
-                    EndDelimiter = EndDelimiter
-                });
+                    changes =
+                    [
+                        new SqlChange
+                        {
+                            Sql = sqlText,
+                            Dbms = Dbms,
+                            SplitStatements = SplitStatements,
+                            StripComments = StripComments,
+                            EndDelimiter = EndDelimiter
+                        }
+                    ];
+                }
             }
 
-            var rollbacks = new List<RollbackDefinition>(Rollbacks);
             if (_hasRollbackDirective)
             {
-                if (_rollbackLines.Count > 0)
+                if (_hasRollbackLine)
                 {
-                    rollbacks.Add(new RollbackDefinition
+                    AddRollback(new RollbackDefinition
                     {
-                        RawSql = string.Join('\n', _rollbackLines),
+                        RawSql = rollbackBuilder.ToString(),
                         SplitStatements = SplitStatements,
-                        StripComments = !StripComments ? false : true,
+                        StripComments = StripComments,
                         EndDelimiter = EndDelimiter
                     });
                 }
-                else if (_rollbackExplicitEmpty || rollbacks.Count == 0)
+                else if (_rollbackExplicitEmpty || (_singleRollback is null && _rollbacks is null))
                 {
-                    rollbacks.Add(new RollbackDefinition { IsExplicitEmpty = true });
+                    AddRollback(new RollbackDefinition { IsExplicitEmpty = true });
                 }
             }
+
+            IReadOnlyList<RollbackDefinition> rollbacks = _rollbacks is not null
+                ? _rollbacks
+                : _singleRollback is not null
+                    ? [_singleRollback]
+                    : [];
 
             PreconditionSet? preSet = _hasPreconditionSet
                 ? new PreconditionSet
@@ -803,7 +1158,7 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
                     OnSqlOutput = _onSqlOutput,
                     OnFailMessage = _onFailMessage,
                     OnErrorMessage = _onErrorMessage,
-                    Preconditions = Preconditions
+                    Preconditions = _preconditions ?? (IReadOnlyList<PreconditionBase>)[]
                 }
                 : null;
 
@@ -817,7 +1172,7 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
                 Context = Context,
                 Labels = Labels,
                 Dbms = Dbms,
-                Comment = _comments.Count > 0 ? string.Join('\n', _comments) : null,
+                Comment = _hasComment ? commentBuilder.ToString() : null,
                 RunAlways = RunAlways,
                 RunOnChange = RunOnChange,
                 FailOnError = FailOnError,
@@ -828,11 +1183,29 @@ public sealed class FormattedSqlChangeLogParser : IChangeLogParser
                 ObjectQuotingStrategy = ObjectQuotingStrategy,
                 Created = Created,
                 RunWith = RunWith,
-                ValidCheckSums = ValidCheckSums,
+                ValidCheckSums = _validCheckSums ?? (IReadOnlyList<string>)[],
                 Preconditions = preSet,
                 Changes = changes,
                 Rollbacks = rollbacks
             };
+        }
+
+        private static string TrimStringBuilder(StringBuilder sb)
+        {
+            var start = 0;
+            var len = sb.Length;
+            while (start < len && char.IsWhiteSpace(sb[start]))
+            {
+                start++;
+            }
+
+            var end = len - 1;
+            while (end >= start && char.IsWhiteSpace(sb[end]))
+            {
+                end--;
+            }
+
+            return end < start ? string.Empty : sb.ToString(start, end - start + 1);
         }
     }
 }

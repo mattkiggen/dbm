@@ -13,6 +13,8 @@ public sealed class H2Dialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => false;
     public override bool SupportsSchemas => true;
     public override bool SupportsSequences => true;
+    public override bool SupportsSavepoints => true;
+    public override int MaxBatchInsertRows => 250;
     protected override bool SupportsSequenceDataType => false;
 
     public override string GetCurrentTimestampExpression() => "CURRENT_TIMESTAMP";
@@ -37,6 +39,7 @@ public sealed class HsqlDbDialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => false;
     public override bool SupportsSchemas => true;
     public override bool SupportsSequences => true;
+    public override bool SupportsSavepoints => true;
 
     public override string GetCurrentTimestampExpression() => "CURRENT_TIMESTAMP";
     public override string GetCurrentUserQuery() => "SELECT CURRENT_USER FROM INFORMATION_SCHEMA.SYSTEM_USERS";
@@ -90,6 +93,7 @@ public sealed class Db2Dialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => true;
     public override bool SupportsSchemas => true;
     public override bool SupportsSequences => true;
+    public override bool SupportsSavepoints => true;
     protected override bool SupportsCreateTableIfNotExists => false;
     protected override bool SupportsDropViewIfExists => false;
     protected override bool SupportsDeferrableConstraints => false;
@@ -147,6 +151,7 @@ public sealed class FirebirdDialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => true;
     public override bool SupportsSchemas => false;
     public override bool SupportsSequences => true;
+    public override bool SupportsSavepoints => true;
     protected override bool SupportsCreateTableIfNotExists => false;
     protected override bool SupportsDropViewIfExists => false;
     protected override bool SupportsSequenceDataType => false;
@@ -178,6 +183,7 @@ public sealed class SnowflakeDialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => false;
     public override bool SupportsSchemas => true;
     public override bool SupportsSequences => true;
+    public override int MaxBatchInsertRows => 250;
     protected override bool SupportsSequenceDataType => false;
     protected override bool SupportsDeferrableConstraints => false;
 
@@ -213,6 +219,17 @@ public sealed class DuckDbDialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => true;
     public override bool SupportsSchemas => true;
     public override bool SupportsSequences => true;
+    public override bool SupportsSavepoints => true;
+    public override int MaxBatchInsertRows => 250;
+    public override bool SupportsNativeUpsert => true;
+
+    public override string? GenerateUpsertSql(
+        string qualifiedTable,
+        IReadOnlyList<string> allQuotedColumns,
+        IReadOnlyList<string> pkQuotedColumns,
+        IReadOnlyList<string> updateQuotedColumns,
+        IReadOnlyList<string> valuePlaceholders) =>
+        BuildOnConflictUpsertSql(qualifiedTable, allQuotedColumns, pkQuotedColumns, updateQuotedColumns, valuePlaceholders);
     protected override bool SupportsSequenceDataType => false;
     protected override bool SupportsCommentOn => true;
     protected override bool SupportsDeferrableConstraints => false;

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using DotSchema.Core.Abstractions;
 using DotSchema.Core.Exceptions;
 using DotSchema.Dialects.Urls;
@@ -7,20 +8,26 @@ namespace DotSchema.Dialects.Drivers;
 public sealed class DatabaseDriverRegistry : IDatabaseDriverRegistry
 {
     private readonly OfflineDatabaseDriver _offlineDriver = new();
-    private readonly Dictionary<string, IDatabaseDriver> _drivers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly FrozenDictionary<string, IDatabaseDriver> _drivers;
 
     public DatabaseDriverRegistry()
     {
-        Register(new SqliteDatabaseDriver());
-        Register(new PostgresDatabaseDriver("postgresql"));
-        Register(new PostgresDatabaseDriver("cockroachdb"));
-        Register(new MySqlDatabaseDriver("mysql"));
-        Register(new MySqlDatabaseDriver("mariadb"));
-    }
+        IDatabaseDriver[] drivers =
+        [
+            new SqliteDatabaseDriver(),
+            new PostgresDatabaseDriver("postgresql"),
+            new PostgresDatabaseDriver("cockroachdb"),
+            new MySqlDatabaseDriver("mysql"),
+            new MySqlDatabaseDriver("mariadb")
+        ];
 
-    private void Register(IDatabaseDriver driver)
-    {
-        _drivers[driver.DialectName] = driver;
+        var map = new Dictionary<string, IDatabaseDriver>(drivers.Length, StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < drivers.Length; i++)
+        {
+            map[drivers[i].DialectName] = drivers[i];
+        }
+
+        _drivers = map.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     }
 
     public IDatabaseDriver GetDriver(string connectionString, string? explicitDialect = null)

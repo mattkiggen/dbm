@@ -15,6 +15,46 @@ public class MySqlDialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => false;
     public override bool SupportsSchemas => true;
     public override bool SupportsSequences => false;
+    public override bool SupportsSavepoints => true;
+    public override int MaxBatchInsertRows => 250;
+    public override bool SupportsNativeUpsert => true;
+
+    public override string? GenerateUpsertSql(
+        string qualifiedTable,
+        IReadOnlyList<string> allQuotedColumns,
+        IReadOnlyList<string> pkQuotedColumns,
+        IReadOnlyList<string> updateQuotedColumns,
+        IReadOnlyList<string> valuePlaceholders)
+    {
+        var sb = new StringBuilder(128 + qualifiedTable.Length);
+        sb.Append(updateQuotedColumns.Count == 0 ? "INSERT IGNORE INTO " : "INSERT INTO ");
+        sb.Append(qualifiedTable);
+        sb.Append(" (");
+        AppendJoined(sb, allQuotedColumns);
+        sb.Append(") VALUES (");
+        AppendJoined(sb, valuePlaceholders);
+        sb.Append(')');
+
+        if (updateQuotedColumns.Count > 0)
+        {
+            sb.Append(" ON DUPLICATE KEY UPDATE ");
+            for (var i = 0; i < updateQuotedColumns.Count; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(", ");
+                }
+
+                var col = updateQuotedColumns[i];
+                sb.Append(col);
+                sb.Append(" = VALUES(");
+                sb.Append(col);
+                sb.Append(')');
+            }
+        }
+
+        return sb.ToString();
+    }
 
     protected override string IdentifierQuoteStart => "`";
     protected override string IdentifierQuoteEnd => "`";

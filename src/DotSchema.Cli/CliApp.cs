@@ -7,13 +7,16 @@ namespace DotSchema.Cli;
 
 public sealed class CliApp
 {
-    private readonly IDotSchemaService _service;
+    private readonly Func<IDotSchemaService> _serviceFactory;
+    private IDotSchemaService? _service;
     private readonly TextWriter _stdout;
     private readonly TextWriter _stderr;
     private readonly CliArgumentParser _parser;
     private readonly string _workingDirectory;
     private readonly Func<string, bool> _fileExists;
     private readonly Action<string, string> _writeAllText;
+
+    private IDotSchemaService Service => _service ??= _serviceFactory();
 
     public static string Version { get; } = ResolveVersion();
 
@@ -28,7 +31,34 @@ public sealed class CliApp
         Func<string, string>? readAllText = null,
         Action<string, string>? writeAllText = null)
     {
-        _service = service ?? throw new ArgumentNullException(nameof(service));
+        ArgumentNullException.ThrowIfNull(service);
+        _service = service;
+        _serviceFactory = () => service;
+        _stdout = stdout ?? throw new ArgumentNullException(nameof(stdout));
+        _stderr = stderr ?? throw new ArgumentNullException(nameof(stderr));
+        _workingDirectory = workingDirectory ?? Directory.GetCurrentDirectory();
+        _fileExists = fileExists ?? File.Exists;
+        _writeAllText = writeAllText ?? DefaultWriteAllText;
+        _parser = new CliArgumentParser(
+            propertiesParser,
+            environmentVariables,
+            _workingDirectory,
+            _fileExists,
+            readAllText);
+    }
+
+    public CliApp(
+        Func<IDotSchemaService> serviceFactory,
+        TextWriter stdout,
+        TextWriter stderr,
+        IPropertiesFileParser? propertiesParser = null,
+        IReadOnlyDictionary<string, string>? environmentVariables = null,
+        string? workingDirectory = null,
+        Func<string, bool>? fileExists = null,
+        Func<string, string>? readAllText = null,
+        Action<string, string>? writeAllText = null)
+    {
+        _serviceFactory = serviceFactory ?? throw new ArgumentNullException(nameof(serviceFactory));
         _stdout = stdout ?? throw new ArgumentNullException(nameof(stdout));
         _stderr = stderr ?? throw new ArgumentNullException(nameof(stderr));
         _workingDirectory = workingDirectory ?? Directory.GetCurrentDirectory();
@@ -126,158 +156,160 @@ public sealed class CliApp
         var cfg = options.Configuration;
         var format = options.Format;
 
+        var service = options.CanonicalCommand == CommandCatalog.Init ? null! : Service;
+
         switch (options.CanonicalCommand)
         {
             // ── Update ──────────────────────────────────────────────────────────
             case CommandCatalog.Update:
-                return await EmitUpdateAsync(await _service.UpdateAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitUpdateAsync(await service.UpdateAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.UpdateSql:
-                return await EmitSqlAsync(await _service.UpdateSqlAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.UpdateSqlAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.UpdateCount:
-                return await EmitUpdateAsync(await _service.UpdateCountAsync(new UpdateCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitUpdateAsync(await service.UpdateCountAsync(new UpdateCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.UpdateCountSql:
-                return await EmitSqlAsync(await _service.UpdateCountSqlAsync(new UpdateCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.UpdateCountSqlAsync(new UpdateCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.UpdateToTag:
-                return await EmitUpdateAsync(await _service.UpdateToTagAsync(new UpdateToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitUpdateAsync(await service.UpdateToTagAsync(new UpdateToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.UpdateToTagSql:
-                return await EmitSqlAsync(await _service.UpdateToTagSqlAsync(new UpdateToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.UpdateToTagSqlAsync(new UpdateToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.UpdateTestingRollback:
-                return await EmitUpdateAsync(await _service.UpdateTestingRollbackAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitUpdateAsync(await service.UpdateTestingRollbackAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.UpdateOneChangeSet:
             {
                 var (id, author, path) = RequireChangeSetCoords(options);
-                return await EmitUpdateAsync(await _service.UpdateOneChangeSetAsync(new UpdateOneChangeSetRequest(cfg, id, author, path), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitUpdateAsync(await service.UpdateOneChangeSetAsync(new UpdateOneChangeSetRequest(cfg, id, author, path), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
             }
 
             case CommandCatalog.UpdateOneChangeSetSql:
             {
                 var (id, author, path) = RequireChangeSetCoords(options);
-                return await EmitSqlAsync(await _service.UpdateOneChangeSetSqlAsync(new UpdateOneChangeSetRequest(cfg, id, author, path), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.UpdateOneChangeSetSqlAsync(new UpdateOneChangeSetRequest(cfg, id, author, path), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
             }
 
             // ── Rollback ────────────────────────────────────────────────────────
             case CommandCatalog.Rollback:
-                return await EmitRollbackAsync(await _service.RollbackAsync(new RollbackToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitRollbackAsync(await service.RollbackAsync(new RollbackToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.RollbackSql:
-                return await EmitSqlAsync(await _service.RollbackSqlAsync(new RollbackToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.RollbackSqlAsync(new RollbackToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.RollbackCount:
-                return await EmitRollbackAsync(await _service.RollbackCountAsync(new RollbackCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitRollbackAsync(await service.RollbackCountAsync(new RollbackCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.RollbackCountSql:
-                return await EmitSqlAsync(await _service.RollbackCountSqlAsync(new RollbackCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.RollbackCountSqlAsync(new RollbackCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.RollbackToDate:
-                return await EmitRollbackAsync(await _service.RollbackToDateAsync(new RollbackToDateRequest(cfg, RequireDate(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitRollbackAsync(await service.RollbackToDateAsync(new RollbackToDateRequest(cfg, RequireDate(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.RollbackToDateSql:
-                return await EmitSqlAsync(await _service.RollbackToDateSqlAsync(new RollbackToDateRequest(cfg, RequireDate(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.RollbackToDateSqlAsync(new RollbackToDateRequest(cfg, RequireDate(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.RollbackOneChangeSet:
             {
                 var (id, author, path) = RequireChangeSetCoords(options);
-                return await EmitRollbackAsync(await _service.RollbackOneChangeSetAsync(new RollbackOneChangeSetRequest(cfg, id, author, path, options.Force), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitRollbackAsync(await service.RollbackOneChangeSetAsync(new RollbackOneChangeSetRequest(cfg, id, author, path, options.Force), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
             }
 
             case CommandCatalog.RollbackOneChangeSetSql:
             {
                 var (id, author, path) = RequireChangeSetCoords(options);
-                return await EmitSqlAsync(await _service.RollbackOneChangeSetSqlAsync(new RollbackOneChangeSetRequest(cfg, id, author, path, options.Force), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.RollbackOneChangeSetSqlAsync(new RollbackOneChangeSetRequest(cfg, id, author, path, options.Force), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
             }
 
             case CommandCatalog.RollbackOneUpdate:
-                return await EmitRollbackAsync(await _service.RollbackOneUpdateAsync(new RollbackOneUpdateRequest(cfg, options.DeploymentId, options.Force), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitRollbackAsync(await service.RollbackOneUpdateAsync(new RollbackOneUpdateRequest(cfg, options.DeploymentId, options.Force), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.RollbackOneUpdateSql:
-                return await EmitSqlAsync(await _service.RollbackOneUpdateSqlAsync(new RollbackOneUpdateRequest(cfg, options.DeploymentId, options.Force), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.RollbackOneUpdateSqlAsync(new RollbackOneUpdateRequest(cfg, options.DeploymentId, options.Force), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.FutureRollbackSql:
-                return await EmitSqlAsync(await _service.FutureRollbackSqlAsync(new FutureRollbackRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.FutureRollbackSqlAsync(new FutureRollbackRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.FutureRollbackCountSql:
-                return await EmitSqlAsync(await _service.FutureRollbackCountSqlAsync(new FutureRollbackCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.FutureRollbackCountSqlAsync(new FutureRollbackCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.FutureRollbackFromTagSql:
-                return await EmitSqlAsync(await _service.FutureRollbackFromTagSqlAsync(new FutureRollbackFromTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.FutureRollbackFromTagSqlAsync(new FutureRollbackFromTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             // ── Status / Sync / Validate ────────────────────────────────────────
             case CommandCatalog.Status:
             {
-                var res = await _service.StatusAsync(new StatusRequest(cfg, options.Verbose), ct).ConfigureAwait(false);
+                var res = await service.StatusAsync(new StatusRequest(cfg, options.Verbose), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatStatusResult(res, format, options.Verbose), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
 
             case CommandCatalog.UnexpectedChangeSets:
             {
-                var res = await _service.UnexpectedChangeSetsAsync(new StatusRequest(cfg, options.Verbose), ct).ConfigureAwait(false);
+                var res = await service.UnexpectedChangeSetsAsync(new StatusRequest(cfg, options.Verbose), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatUnexpectedChangeSets(res, format, options.Verbose), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
 
             case CommandCatalog.Validate:
             {
-                var res = await _service.ValidateAsync(cfg, ct).ConfigureAwait(false);
+                var res = await service.ValidateAsync(cfg, ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatValidationResult(res, format), cfg.OutputFile).ConfigureAwait(false);
                 return res.IsValid ? 0 : 1;
             }
 
             case CommandCatalog.History:
             {
-                var res = await _service.HistoryAsync(cfg, ct).ConfigureAwait(false);
+                var res = await service.HistoryAsync(cfg, ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatHistory(res, format), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
 
             case CommandCatalog.ChangeLogSync:
-                return await EmitUpdateAsync(await _service.ChangeLogSyncAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitUpdateAsync(await service.ChangeLogSyncAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.ChangeLogSyncSql:
-                return await EmitSqlAsync(await _service.ChangeLogSyncSqlAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.ChangeLogSyncSqlAsync(new UpdateRequest(cfg), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.ChangeLogSyncCount:
-                return await EmitUpdateAsync(await _service.ChangeLogSyncCountAsync(new UpdateCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitUpdateAsync(await service.ChangeLogSyncCountAsync(new UpdateCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.ChangeLogSyncCountSql:
-                return await EmitSqlAsync(await _service.ChangeLogSyncCountSqlAsync(new UpdateCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.ChangeLogSyncCountSqlAsync(new UpdateCountRequest(cfg, RequireCount(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.ChangeLogSyncToTag:
-                return await EmitUpdateAsync(await _service.ChangeLogSyncToTagAsync(new UpdateToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitUpdateAsync(await service.ChangeLogSyncToTagAsync(new UpdateToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.ChangeLogSyncToTagSql:
-                return await EmitSqlAsync(await _service.ChangeLogSyncToTagSqlAsync(new UpdateToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.ChangeLogSyncToTagSqlAsync(new UpdateToTagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.MarkNextChangeSetRan:
-                return await EmitUpdateAsync(await _service.MarkNextChangeSetRanAsync(cfg, ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitUpdateAsync(await service.MarkNextChangeSetRanAsync(cfg, ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.MarkNextChangeSetRanSql:
-                return await EmitSqlAsync(await _service.MarkNextChangeSetRanSqlAsync(cfg, ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitSqlAsync(await service.MarkNextChangeSetRanSqlAsync(cfg, ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.CalculateChecksum:
             {
                 var identifier = RequireChangeSetIdentifier(options);
-                var res = await _service.CalculateChecksumAsync(new CalculateChecksumRequest(cfg, identifier), ct).ConfigureAwait(false);
+                var res = await service.CalculateChecksumAsync(new CalculateChecksumRequest(cfg, identifier), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatCalculateChecksum(res, format), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
 
             case CommandCatalog.ClearChecksums:
-                return await EmitOperationAsync(await _service.ClearChecksumsAsync(cfg, ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitOperationAsync(await service.ClearChecksumsAsync(cfg, ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.Tag:
-                return await EmitOperationAsync(await _service.TagAsync(new TagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitOperationAsync(await service.TagAsync(new TagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.TagExists:
             {
-                var res = await _service.TagExistsAsync(new TagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false);
+                var res = await service.TagExistsAsync(new TagRequest(cfg, RequireTag(options)), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatTagExists(res, format), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
@@ -285,32 +317,32 @@ public sealed class CliApp
             // ── Locks ───────────────────────────────────────────────────────────
             case CommandCatalog.ListLocks:
             {
-                var res = await _service.ListLocksAsync(cfg, ct).ConfigureAwait(false);
+                var res = await service.ListLocksAsync(cfg, ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatLocks(res, format), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
 
             case CommandCatalog.ReleaseLocks:
-                return await EmitOperationAsync(await _service.ReleaseLocksAsync(cfg, ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitOperationAsync(await service.ReleaseLocksAsync(cfg, ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             // ── Snapshot & Diff ─────────────────────────────────────────────────
             case CommandCatalog.Snapshot:
             {
-                var res = await _service.SnapshotAsync(new SnapshotRequest(cfg, format ?? "json", options.Schemas), ct).ConfigureAwait(false);
+                var res = await service.SnapshotAsync(new SnapshotRequest(cfg, format ?? "json", options.Schemas), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatSnapshot(res, format), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
 
             case CommandCatalog.SnapshotReference:
             {
-                var res = await _service.SnapshotReferenceAsync(new SnapshotRequest(cfg, format ?? "json", options.Schemas), ct).ConfigureAwait(false);
+                var res = await service.SnapshotReferenceAsync(new SnapshotRequest(cfg, format ?? "json", options.Schemas), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatSnapshot(res, format), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
 
             case CommandCatalog.Diff:
             {
-                var res = await _service.DiffAsync(new DiffRequest(cfg, options.DiffTypes, format ?? "text"), ct).ConfigureAwait(false);
+                var res = await service.DiffAsync(new DiffRequest(cfg, options.DiffTypes, format ?? "text"), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatDiff(res, format), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
@@ -319,7 +351,7 @@ public sealed class CliApp
             {
                 var outputFile = cfg.OutputFile ?? cfg.ChangeLogFile
                     ?? throw new ConfigurationException("Command 'diff-changelog' requires '--changelog-file' or '--output-file'.");
-                var res = await _service.DiffChangeLogAsync(new DiffChangeLogRequest(cfg, outputFile, options.DiffTypes, options.Author), ct).ConfigureAwait(false);
+                var res = await service.DiffChangeLogAsync(new DiffChangeLogRequest(cfg, outputFile, options.DiffTypes, options.Author), ct).ConfigureAwait(false);
                 await _stdout.WriteAsync(OutputFormatter.FormatChangeLogGeneration(res, format)).ConfigureAwait(false);
                 return 0;
             }
@@ -328,14 +360,14 @@ public sealed class CliApp
             {
                 var outputFile = cfg.OutputFile ?? cfg.ChangeLogFile
                     ?? throw new ConfigurationException("Command 'generate-changelog' requires '--changelog-file' or '--output-file'.");
-                var res = await _service.GenerateChangeLogAsync(new GenerateChangeLogRequest(cfg, outputFile, options.DiffTypes, options.Author), ct).ConfigureAwait(false);
+                var res = await service.GenerateChangeLogAsync(new GenerateChangeLogRequest(cfg, outputFile, options.DiffTypes, options.Author), ct).ConfigureAwait(false);
                 await _stdout.WriteAsync(OutputFormatter.FormatChangeLogGeneration(res, format)).ConfigureAwait(false);
                 return 0;
             }
 
             // ── Utility ─────────────────────────────────────────────────────────
             case CommandCatalog.DropAll:
-                return await EmitOperationAsync(await _service.DropAllAsync(new DropAllRequest(cfg, options.Schemas), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
+                return await EmitOperationAsync(await service.DropAllAsync(new DropAllRequest(cfg, options.Schemas), ct).ConfigureAwait(false), cfg.OutputFile, format).ConfigureAwait(false);
 
             case CommandCatalog.ExecuteSql:
             {
@@ -343,7 +375,7 @@ public sealed class CliApp
                 {
                     throw new ConfigurationException("Command 'execute-sql' requires '--sql' or '--sql-file'.");
                 }
-                var res = await _service.ExecuteSqlAsync(new ExecuteSqlRequest(cfg, options.Sql, options.SqlFile, options.Delimiter), ct).ConfigureAwait(false);
+                var res = await service.ExecuteSqlAsync(new ExecuteSqlRequest(cfg, options.Sql, options.SqlFile, options.Delimiter), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatExecuteSql(res, format), cfg.OutputFile).ConfigureAwait(false);
                 return res.Success ? 0 : 1;
             }
@@ -353,7 +385,7 @@ public sealed class CliApp
                 var outDir = options.OutputDirectory
                     ?? (options.PositionalArgs.Count > 0 ? options.PositionalArgs[0] : null)
                     ?? throw new ConfigurationException("Command 'db-doc' requires '--output-directory'.");
-                var res = await _service.DbDocAsync(new DbDocRequest(cfg, outDir), ct).ConfigureAwait(false);
+                var res = await service.DbDocAsync(new DbDocRequest(cfg, outDir), ct).ConfigureAwait(false);
                 await _stdout.WriteAsync(OutputFormatter.FormatDbDoc(res, format)).ConfigureAwait(false);
                 return 0;
             }
@@ -362,13 +394,13 @@ public sealed class CliApp
             {
                 if (string.Equals(options.SubCommand, "show", StringComparison.OrdinalIgnoreCase))
                 {
-                    var showRes = await _service.ChecksShowAsync(ct).ConfigureAwait(false);
+                    var showRes = await service.ChecksShowAsync(ct).ConfigureAwait(false);
                     await WriteOutputAsync(OutputFormatter.FormatChecksList(showRes, format), cfg.OutputFile).ConfigureAwait(false);
                     return 0;
                 }
 
                 var checksCfg = WithChecksSettingsFile(cfg, options.ChecksSettingsFile);
-                var runRes = await _service.ChecksRunAsync(new ChecksRunRequest(checksCfg, options.ChecksScope, format ?? "text"), ct).ConfigureAwait(false);
+                var runRes = await service.ChecksRunAsync(new ChecksRunRequest(checksCfg, options.ChecksScope, format ?? "text"), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatChecksRun(runRes, format), cfg.OutputFile).ConfigureAwait(false);
                 return runRes.Passed ? 0 : 1;
             }
@@ -376,14 +408,14 @@ public sealed class CliApp
             case CommandCatalog.ChecksRun:
             {
                 var checksCfg = WithChecksSettingsFile(cfg, options.ChecksSettingsFile);
-                var runRes = await _service.ChecksRunAsync(new ChecksRunRequest(checksCfg, options.ChecksScope, format ?? "text"), ct).ConfigureAwait(false);
+                var runRes = await service.ChecksRunAsync(new ChecksRunRequest(checksCfg, options.ChecksScope, format ?? "text"), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatChecksRun(runRes, format), cfg.OutputFile).ConfigureAwait(false);
                 return runRes.Passed ? 0 : 1;
             }
 
             case CommandCatalog.ChecksShow:
             {
-                var showRes = await _service.ChecksShowAsync(ct).ConfigureAwait(false);
+                var showRes = await service.ChecksShowAsync(ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatChecksList(showRes, format), cfg.OutputFile).ConfigureAwait(false);
                 return 0;
             }
@@ -396,12 +428,12 @@ public sealed class CliApp
 
                 if (string.Equals(options.SubCommand, "validate", StringComparison.OrdinalIgnoreCase))
                 {
-                    var valRes = await _service.FlowValidateAsync(new FlowRequest(cfg, flowFile), ct).ConfigureAwait(false);
+                    var valRes = await service.FlowValidateAsync(new FlowRequest(cfg, flowFile), ct).ConfigureAwait(false);
                     await WriteOutputAsync(OutputFormatter.FormatValidationResult(valRes, format), cfg.OutputFile).ConfigureAwait(false);
                     return valRes.IsValid ? 0 : 1;
                 }
 
-                var flowRes = await _service.FlowAsync(new FlowRequest(cfg, flowFile), ct).ConfigureAwait(false);
+                var flowRes = await service.FlowAsync(new FlowRequest(cfg, flowFile), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatFlowResult(flowRes, format), cfg.OutputFile).ConfigureAwait(false);
                 return flowRes.Success ? 0 : 1;
             }
@@ -411,7 +443,7 @@ public sealed class CliApp
                 var flowFile = options.FlowFile
                     ?? (options.PositionalArgs.Count > 0 ? options.PositionalArgs[0] : null)
                     ?? "dotschema.flowfile.yaml";
-                var valRes = await _service.FlowValidateAsync(new FlowRequest(cfg, flowFile), ct).ConfigureAwait(false);
+                var valRes = await service.FlowValidateAsync(new FlowRequest(cfg, flowFile), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatValidationResult(valRes, format), cfg.OutputFile).ConfigureAwait(false);
                 return valRes.IsValid ? 0 : 1;
             }
@@ -429,7 +461,7 @@ public sealed class CliApp
                     ?? throw new ConfigurationException("Command 'convert-changelog' requires '--target-changelog-file' or '--output-file'.");
 
                 var targetFormat = options.TargetFormat ?? options.Format;
-                var res = await _service.ConvertChangeLogAsync(new ConvertChangeLogRequest(cfg, src, dst, targetFormat), ct).ConfigureAwait(false);
+                var res = await service.ConvertChangeLogAsync(new ConvertChangeLogRequest(cfg, src, dst, targetFormat), ct).ConfigureAwait(false);
                 await _stdout.WriteAsync(OutputFormatter.FormatChangeLogGeneration(res, format)).ConfigureAwait(false);
                 return 0;
             }

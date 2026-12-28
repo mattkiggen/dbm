@@ -72,19 +72,63 @@ public sealed record QueryResult(
     IReadOnlyList<string> Columns,
     IReadOnlyList<IReadOnlyList<object?>> Rows)
 {
+    private const int MapThreshold = 4;
+    private Dictionary<string, int>? _columnIndexMap;
+
     public static QueryResult Empty { get; } = new([], []);
+
+    public bool Equals(QueryResult? other)
+    {
+        if (ReferenceEquals(this, other))
+        {
+            return true;
+        }
+
+        if (other is null)
+        {
+            return false;
+        }
+
+        return EqualityComparer<IReadOnlyList<string>>.Default.Equals(Columns, other.Columns) &&
+               EqualityComparer<IReadOnlyList<IReadOnlyList<object?>>>.Default.Equals(Rows, other.Rows);
+    }
+
+    public override int GetHashCode() => HashCode.Combine(Columns, Rows);
 
     public int GetColumnIndex(string columnName)
     {
-        for (var i = 0; i < Columns.Count; i++)
+        var count = Columns.Count;
+        if (count == 0)
         {
-            if (Columns[i].Equals(columnName, StringComparison.OrdinalIgnoreCase))
-            {
-                return i;
-            }
+            return -1;
         }
 
-        return -1;
+        if (count <= MapThreshold)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                if (Columns[i].Equals(columnName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        var map = _columnIndexMap;
+        if (map is null)
+        {
+            map = new Dictionary<string, int>(count, StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < count; i++)
+            {
+                map.TryAdd(Columns[i], i);
+            }
+
+            _columnIndexMap = map;
+        }
+
+        return map.TryGetValue(columnName, out var index) ? index : -1;
     }
 
     public object? GetValue(int rowIndex, string columnName)

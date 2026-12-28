@@ -1,4 +1,5 @@
-using System.Globalization;
+using System.Buffers;
+using System.Buffers.Text;
 using System.Text;
 
 namespace DotSchema.Core.Checksum;
@@ -9,16 +10,53 @@ namespace DotSchema.Core.Checksum;
 /// </summary>
 public sealed class CanonicalWriter
 {
-    private readonly StringBuilder _sb = new(256);
+    private const int DefaultBufferSize = 1024;
+    private const int MaxRetainedBufferSize = 64 * 1024;
+    private const int MaxRetainedPoolArray = 1024;
+
+    private static readonly SearchValues<char> SpecialChars = SearchValues.Create("\\\"\r\n\t");
+
+    [ThreadStatic]
+    private static CanonicalWriter? t_cached;
+
+    private byte[] _buffer = new byte[DefaultBufferSize];
+    private int _pos;
+
+    internal static CanonicalWriter Rent()
+    {
+        var writer = t_cached;
+        if (writer is not null)
+        {
+            t_cached = null;
+            writer._pos = 0;
+            return writer;
+        }
+
+        return new CanonicalWriter();
+    }
+
+    internal static void Return(CanonicalWriter writer)
+    {
+        if (writer._buffer.Length <= MaxRetainedBufferSize)
+        {
+            writer._pos = 0;
+            t_cached = writer;
+        }
+    }
+
+    internal ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, _pos);
+
+    internal void Reset() => _pos = 0;
 
     public void BeginObject(string typeName)
     {
-        _sb.Append(typeName).Append('{');
+        WriteUtf8(typeName.AsSpan());
+        WriteByte((byte)'{');
     }
 
     public void EndObject()
     {
-        _sb.Append('}');
+        WriteByte((byte)'}');
     }
 
     public void Field(string name, string? value)
@@ -28,9 +66,10 @@ public sealed class CanonicalWriter
             return;
         }
 
-        _sb.Append(name).Append('=');
-        WriteNormalizedString(value);
-        _sb.Append(';');
+        WriteUtf8(name.AsSpan());
+        WriteByte((byte)'=');
+        WriteNormalizedString(value.AsSpan());
+        WriteByte((byte)';');
     }
 
     public void FieldNormalizedSql(string name, string? value)
@@ -40,10 +79,10 @@ public sealed class CanonicalWriter
             return;
         }
 
-        _sb.Append(name).Append('=');
-        var normalized = NormalizeSql(value);
-        WriteNormalizedString(normalized);
-        _sb.Append(';');
+        WriteUtf8(name.AsSpan());
+        WriteByte((byte)'=');
+        WriteNormalizedString(value.AsSpan().Trim());
+        WriteByte((byte)';');
     }
 
     public void Field(string name, bool? value)
@@ -53,7 +92,10 @@ public sealed class CanonicalWriter
             return;
         }
 
-        _sb.Append(name).Append('=').Append(value.Value ? "true" : "false").Append(';');
+        WriteUtf8(name.AsSpan());
+        WriteByte((byte)'=');
+        WriteAsciiLiteral(value.Value ? "true"u8 : "false"u8);
+        WriteByte((byte)';');
     }
 
     public void Field(string name, bool value, bool defaultValue = false)
@@ -63,7 +105,10 @@ public sealed class CanonicalWriter
             return;
         }
 
-        _sb.Append(name).Append('=').Append(value ? "true" : "false").Append(';');
+        WriteUtf8(name.AsSpan());
+        WriteByte((byte)'=');
+        WriteAsciiLiteral(value ? "true"u8 : "false"u8);
+        WriteByte((byte)';');
     }
 
     public void Field(string name, int? value)
@@ -73,7 +118,12 @@ public sealed class CanonicalWriter
             return;
         }
 
-        _sb.Append(name).Append('=').Append(value.Value.ToString(CultureInfo.InvariantCulture)).Append(';');
+        WriteUtf8(name.AsSpan());
+        WriteByte((byte)'=');
+        EnsureCapacity(12);
+        Utf8Formatter.TryFormat(value.Value, _buffer.AsSpan(_pos), out var written);
+        _pos += written;
+        WriteByte((byte)';');
     }
 
     public void Field(string name, long? value)
@@ -83,7 +133,12 @@ public sealed class CanonicalWriter
             return;
         }
 
-        _sb.Append(name).Append('=').Append(value.Value.ToString(CultureInfo.InvariantCulture)).Append(';');
+        WriteUtf8(name.AsSpan());
+        WriteByte((byte)'=');
+        EnsureCapacity(21);
+        Utf8Formatter.TryFormat(value.Value, _buffer.AsSpan(_pos), out var written);
+        _pos += written;
+        WriteByte((byte)';');
     }
 
     public void Field<T>(string name, IReadOnlyList<T>? items, Action<CanonicalWriter, T> writeItem)
@@ -93,18 +148,19 @@ public sealed class CanonicalWriter
             return;
         }
 
-        _sb.Append(name).Append("=[");
+        WriteUtf8(name.AsSpan());
+        WriteAsciiLiteral("=["u8);
         for (var i = 0; i < items.Count; i++)
         {
             if (i > 0)
             {
-                _sb.Append(',');
+                WriteByte((byte)',');
             }
 
             writeItem(this, items[i]);
         }
 
-        _sb.Append("];");
+        WriteAsciiLiteral("];"u8);
     }
 
     public void Field(string name, IReadOnlyList<string>? items)
@@ -114,18 +170,19 @@ public sealed class CanonicalWriter
             return;
         }
 
-        _sb.Append(name).Append("=[");
+        WriteUtf8(name.AsSpan());
+        WriteAsciiLiteral("=["u8);
         for (var i = 0; i < items.Count; i++)
         {
             if (i > 0)
             {
-                _sb.Append(',');
+                WriteByte((byte)',');
             }
 
-            WriteNormalizedString(items[i]);
+            WriteNormalizedString(items[i].AsSpan());
         }
 
-        _sb.Append("];");
+        WriteAsciiLiteral("];"u8);
     }
 
     public void Field(string name, IReadOnlyDictionary<string, string>? map)
@@ -135,28 +192,88 @@ public sealed class CanonicalWriter
             return;
         }
 
-        var keys = new List<string>(map.Keys);
-        keys.Sort(StringComparer.Ordinal);
+        WriteUtf8(name.AsSpan());
+        WriteAsciiLiteral("={"u8);
 
-        _sb.Append(name).Append("={");
-        for (var i = 0; i < keys.Count; i++)
+        if (map.Count == 1)
         {
-            if (i > 0)
+            foreach (var kvp in map)
             {
-                _sb.Append(',');
+                WriteNormalizedString(kvp.Key.AsSpan());
+                WriteByte((byte)':');
+                WriteNormalizedString(kvp.Value.AsSpan());
             }
 
-            WriteNormalizedString(keys[i]);
-            _sb.Append(':');
-            WriteNormalizedString(map[keys[i]]);
+            WriteAsciiLiteral("};"u8);
+            return;
         }
 
-        _sb.Append("};");
+        var count = map.Count;
+        var rented = count <= MaxRetainedPoolArray ? ArrayPool<string>.Shared.Rent(count) : new string[count];
+        try
+        {
+            var idx = 0;
+            foreach (var key in map.Keys)
+            {
+                rented[idx++] = key;
+            }
+
+            Array.Sort(rented, 0, count, StringComparer.Ordinal);
+
+            for (var i = 0; i < count; i++)
+            {
+                if (i > 0)
+                {
+                    WriteByte((byte)',');
+                }
+
+                var key = rented[i];
+                WriteNormalizedString(key.AsSpan());
+                WriteByte((byte)':');
+                WriteNormalizedString(map[key].AsSpan());
+            }
+        }
+        finally
+        {
+            if (count <= MaxRetainedPoolArray)
+            {
+                ArrayPool<string>.Shared.Return(rented, clearArray: true);
+            }
+        }
+
+        WriteAsciiLiteral("};"u8);
     }
 
     public void WriteRaw(string text)
     {
-        _sb.Append(text);
+        WriteUtf8(text.AsSpan());
+    }
+
+    internal void WriteNormalizedSqlRaw(ReadOnlySpan<char> sql)
+    {
+        var trimmed = sql.Trim();
+        while (!trimmed.IsEmpty)
+        {
+            var idx = trimmed.IndexOf('\r');
+            if (idx < 0)
+            {
+                WriteUtf8(trimmed);
+                return;
+            }
+
+            if (idx > 0)
+            {
+                WriteUtf8(trimmed[..idx]);
+            }
+
+            WriteByte((byte)'\n');
+            if (idx + 1 < trimmed.Length && trimmed[idx + 1] == '\n')
+            {
+                idx++;
+            }
+
+            trimmed = trimmed[(idx + 1)..];
+        }
     }
 
     public static string NormalizeLineEndings(string input)
@@ -166,7 +283,8 @@ public sealed class CanonicalWriter
             return input;
         }
 
-        return input.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        var replaced = input.Replace("\r\n", "\n", StringComparison.Ordinal);
+        return replaced.IndexOf('\r') < 0 ? replaced : replaced.Replace('\r', '\n');
     }
 
     public static string NormalizeSql(string sql)
@@ -174,34 +292,111 @@ public sealed class CanonicalWriter
         return NormalizeLineEndings(sql).Trim();
     }
 
-    private void WriteNormalizedString(string value)
+    private void WriteNormalizedString(ReadOnlySpan<char> value)
     {
-        var normalized = NormalizeLineEndings(value);
-        _sb.Append('"');
-        foreach (var ch in normalized)
+        WriteByte((byte)'"');
+
+        while (!value.IsEmpty)
         {
+            var idx = value.IndexOfAny(SpecialChars);
+            if (idx < 0)
+            {
+                WriteUtf8(value);
+                break;
+            }
+
+            if (idx > 0)
+            {
+                WriteUtf8(value[..idx]);
+            }
+
+            var ch = value[idx];
             switch (ch)
             {
                 case '\\':
-                    _sb.Append("\\\\");
+                    WriteAsciiLiteral("\\\\"u8);
                     break;
                 case '"':
-                    _sb.Append("\\\"");
+                    WriteAsciiLiteral("\\\""u8);
                     break;
                 case '\n':
-                    _sb.Append("\\n");
+                    WriteAsciiLiteral("\\n"u8);
                     break;
                 case '\t':
-                    _sb.Append("\\t");
+                    WriteAsciiLiteral("\\t"u8);
                     break;
-                default:
-                    _sb.Append(ch);
+                case '\r':
+                    WriteAsciiLiteral("\\n"u8);
+                    if (idx + 1 < value.Length && value[idx + 1] == '\n')
+                    {
+                        idx++;
+                    }
                     break;
             }
+
+            value = value[(idx + 1)..];
         }
 
-        _sb.Append('"');
+        WriteByte((byte)'"');
     }
 
-    public override string ToString() => _sb.ToString();
+    private void WriteUtf8(ReadOnlySpan<char> chars)
+    {
+        if (chars.IsEmpty)
+        {
+            return;
+        }
+
+        EnsureCapacity(chars.Length);
+        var status = Ascii.FromUtf16(chars, _buffer.AsSpan(_pos), out var written);
+        _pos += written;
+        if (status == OperationStatus.Done)
+        {
+            return;
+        }
+
+        var remaining = chars[written..];
+        var maxBytes = Encoding.UTF8.GetMaxByteCount(remaining.Length);
+        EnsureCapacity(maxBytes);
+        _pos += Encoding.UTF8.GetBytes(remaining, _buffer.AsSpan(_pos));
+    }
+
+    private void WriteByte(byte b)
+    {
+        if (_pos >= _buffer.Length)
+        {
+            Grow(1);
+        }
+
+        _buffer[_pos++] = b;
+    }
+
+    private void WriteAsciiLiteral(ReadOnlySpan<byte> literal)
+    {
+        EnsureCapacity(literal.Length);
+        literal.CopyTo(_buffer.AsSpan(_pos));
+        _pos += literal.Length;
+    }
+
+    private void EnsureCapacity(int additional)
+    {
+        if (_pos + additional > _buffer.Length)
+        {
+            Grow(additional);
+        }
+    }
+
+    private void Grow(int additional)
+    {
+        var required = _pos + additional;
+        var newSize = _buffer.Length * 2;
+        if (newSize < required)
+        {
+            newSize = required;
+        }
+
+        Array.Resize(ref _buffer, newSize);
+    }
+
+    public override string ToString() => Encoding.UTF8.GetString(_buffer, 0, _pos);
 }

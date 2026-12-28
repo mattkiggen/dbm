@@ -15,6 +15,12 @@ public class MsSqlDialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => true;
     public override bool SupportsSchemas => true;
     public override bool SupportsSequences => true;
+    public override bool SupportsSavepoints => true;
+    public override int MaxBatchInsertRows => 250;
+
+    public override string GenerateSavepointSql(string savepointName) => $"SAVE TRANSACTION {savepointName}";
+    public override string GenerateReleaseSavepointSql(string savepointName) => string.Empty;
+    public override string GenerateRollbackToSavepointSql(string savepointName) => $"ROLLBACK TRANSACTION {savepointName}";
 
     protected override string IdentifierQuoteStart => "[";
     protected override string IdentifierQuoteEnd => "]";

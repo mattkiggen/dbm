@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using DotSchema.Core.Abstractions;
 using DotSchema.Core.Exceptions;
 using DotSchema.Dialects.Urls;
@@ -9,40 +10,48 @@ namespace DotSchema.Dialects.Dialects;
 /// </summary>
 public sealed class DatabaseDialectRegistry : IDatabaseDialectRegistry
 {
-    private readonly Dictionary<string, IDatabaseDialect> _byName = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<string> _supportedDialects = [];
+    private readonly FrozenDictionary<string, IDatabaseDialect> _byName;
+    private readonly string[] _supportedDialects;
 
     public DatabaseDialectRegistry()
     {
-        Register(new SqliteDialect());
-        Register(new PostgresDialect());
-        Register(new MySqlDialect());
-        Register(new MariaDbDialect());
-        Register(new MsSqlDialect());
-        Register(new OracleDialect());
-        Register(new H2Dialect());
-        Register(new HsqlDbDialect());
-        Register(new DerbyDialect());
-        Register(new CockroachDbDialect());
-        Register(new Db2Dialect());
-        Register(new InformixDialect());
-        Register(new FirebirdDialect());
-        Register(new SybaseDialect());
-        Register(new SnowflakeDialect());
-        Register(new DuckDbDialect());
+        IDatabaseDialect[] dialects =
+        [
+            new SqliteDialect(),
+            new PostgresDialect(),
+            new MySqlDialect(),
+            new MariaDbDialect(),
+            new MsSqlDialect(),
+            new OracleDialect(),
+            new H2Dialect(),
+            new HsqlDbDialect(),
+            new DerbyDialect(),
+            new CockroachDbDialect(),
+            new Db2Dialect(),
+            new InformixDialect(),
+            new FirebirdDialect(),
+            new SybaseDialect(),
+            new SnowflakeDialect(),
+            new DuckDbDialect()
+        ];
+
+        var byName = new Dictionary<string, IDatabaseDialect>(dialects.Length * 3, StringComparer.OrdinalIgnoreCase);
+        _supportedDialects = new string[dialects.Length];
+        for (var i = 0; i < dialects.Length; i++)
+        {
+            var dialect = dialects[i];
+            _supportedDialects[i] = dialect.Name;
+            byName[dialect.Name] = dialect;
+            foreach (var alias in dialect.Aliases)
+            {
+                byName[alias] = dialect;
+            }
+        }
+
+        _byName = byName.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     }
 
     public IReadOnlyList<string> SupportedDialects => _supportedDialects;
-
-    private void Register(IDatabaseDialect dialect)
-    {
-        _supportedDialects.Add(dialect.Name);
-        _byName[dialect.Name] = dialect;
-        foreach (var alias in dialect.Aliases)
-        {
-            _byName[alias] = dialect;
-        }
-    }
 
     public IDatabaseDialect GetByName(string name)
     {

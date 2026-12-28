@@ -10,10 +10,10 @@ namespace DotSchema.Dialects.Sql;
 internal static class SqlDialectHelpers
 {
     public static string EscapeStringLiteral(string value) =>
-        value.Replace("'", "''", StringComparison.Ordinal);
+        value.IndexOf('\'') < 0 ? value : value.Replace("'", "''", StringComparison.Ordinal);
 
     public static string QuoteStringLiteral(string value) =>
-        $"'{EscapeStringLiteral(value)}'";
+        value.IndexOf('\'') < 0 ? string.Concat("'", value, "'") : string.Concat("'", value.Replace("'", "''", StringComparison.Ordinal), "'");
 
     public static string FormatNumber(object value) => value switch
     {

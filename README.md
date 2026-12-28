@@ -65,6 +65,30 @@ dotnet test DotSchema.sln -c Release
 dotnet publish src/DotSchema.Cli/DotSchema.Cli.csproj -c Release -r osx-arm64 -o artifacts/aot
 ```
 
+## Performance Benchmarks
+
+Measured on Apple Silicon (`macOS Arm64`, 10-core, `.NET 11.0.0`, Release) using `benchmarks/DotSchema.Benchmarks` (`benchmarks/baseline.json` vs `benchmarks/after.json`):
+
+| Benchmark | Before | After | Speedup | Throughput (After) | Alloc Reduction |
+|---|---:|---:|---:|---:|---:|
+| `Checksum_5000ChangeSets_Repeat` | 8.664 ms | **0.026 ms** | **337.1x** | 194.6M changesets/s | **0 B** (from 7.90 MB) |
+| `Checksum_5000ChangeSets_Cold` | 10.730 ms | **7.137 ms** | **1.5x** | 700.6K changesets/s | **16.8x** (7.90 MB → 481 KB) |
+| `Offline_Oracle_Update_1000ChangeSets` | 396.494 ms | **14.960 ms** | **26.5x** | 66.8K changesets/s | **103.7x** (1.18 GB → 11.7 MB) |
+| `Offline_Postgres_Update_1000ChangeSets` | 354.353 ms | **14.901 ms** | **23.8x** | 67.1K changesets/s | **89.8x** (1.01 GB → 11.5 MB) |
+| `Parse_Xml_2000ChangeSets` | 51.427 ms | **5.934 ms** | **8.7x** | 337.0K changesets/s | **8.0x** (25.5 MB → 3.18 MB) |
+| `AotCli_SqliteUpdate_500ChangeSets` | 319.844 ms | **43.173 ms** | **7.4x** | 11.6K changesets/s | End-to-end Native AOT CLI |
+| `Sqlite_Update_500ChangeSets` | 221.596 ms | **33.060 ms** | **6.7x** | 15.1K changesets/s | **2.2x** (10.2 MB → 4.63 MB) |
+| `Parse_Yaml_2000ChangeSets` | 46.175 ms | **7.146 ms** | **6.5x** | 279.9K changesets/s | **9.3x** (24.7 MB → 2.65 MB) |
+| `Parse_Json_2000ChangeSets` | 20.251 ms | **4.011 ms** | **5.0x** | 498.7K changesets/s | **4.4x** (11.8 MB → 2.67 MB) |
+| `Parse_FormattedSql_2000ChangeSets` | 4.122 ms | **1.037 ms** | **4.0x** | 1.93M changesets/s | **5.2x** (9.27 MB → 1.77 MB) |
+| `Sqlite_LoadData_10000Rows` | 39.979 ms | **13.385 ms** | **3.0x** | 747.1K rows/s | **3.5x** (35.8 MB → 10.3 MB) |
+| `Sqlite_LoadUpdateData_5000Rows` | 30.492 ms | **12.095 ms** | **2.5x** | 413.4K rows/s | **3.0x** (24.8 MB → 8.33 MB) |
+| `SqlSplitter_10000Statements` | 2.309 ms | **0.971 ms** | **2.4x** | 10.3M stmts/s | 1.02x (4.78 MB → 4.70 MB) |
+| `CsvReader_20000Rows` | 8.132 ms | **4.506 ms** | **1.8x** | 4.44M rows/s | **2.4x** (14.8 MB → 6.27 MB) |
+
+- **Native AOT Binary (`osx-arm64`, Speed + StripSymbols):** `20 MB` (`20,880,824` bytes) Mach-O 64-bit arm64 executable, **0 IL2xxx/IL3xxx trim/AOT warnings**, ~`5.2 ms` per `--version` process invocation (`52.279 ms` for 10 runs).
+- **Reproduce:** `dotnet run -c Release --project benchmarks/DotSchema.Benchmarks -- --json benchmarks/after.json --aot-binary artifacts/aot/dotschema`
+
 ## Example CLI Usage
 
 ```bash

@@ -180,4 +180,67 @@ public sealed class DialectRegistryAndTypesTests
             Assert.NotNull(introspector);
         }
     }
+
+    [Fact]
+    public void SavepointsAndBatchInsertCapabilities_MatchDialectSemantics()
+    {
+        var sqlite = _services.DialectRegistry.GetByName("sqlite");
+        var pg = _services.DialectRegistry.GetByName("postgresql");
+        var mysql = _services.DialectRegistry.GetByName("mysql");
+        var mssql = _services.DialectRegistry.GetByName("mssql");
+        var oracle = _services.DialectRegistry.GetByName("oracle");
+        var duckdb = _services.DialectRegistry.GetByName("duckdb");
+        var snowflake = _services.DialectRegistry.GetByName("snowflake");
+
+        foreach (var name in new[] { "sqlite", "postgresql", "cockroachdb", "mysql", "mariadb", "mssql", "h2", "oracle", "hsqldb", "firebird", "db2", "duckdb" })
+        {
+            Assert.True(_services.DialectRegistry.GetByName(name).SupportsSavepoints, $"{name} should support savepoints");
+        }
+
+        Assert.Equal("SAVEPOINT sp_1", sqlite.GenerateSavepointSql("sp_1"));
+        Assert.Equal("RELEASE SAVEPOINT sp_1", sqlite.GenerateReleaseSavepointSql("sp_1"));
+        Assert.Equal("ROLLBACK TO SAVEPOINT sp_1", sqlite.GenerateRollbackToSavepointSql("sp_1"));
+
+        Assert.Equal("SAVE TRANSACTION sp_1", mssql.GenerateSavepointSql("sp_1"));
+        Assert.Equal(string.Empty, mssql.GenerateReleaseSavepointSql("sp_1"));
+        Assert.Equal("ROLLBACK TRANSACTION sp_1", mssql.GenerateRollbackToSavepointSql("sp_1"));
+
+        Assert.Equal("SAVEPOINT sp_1", oracle.GenerateSavepointSql("sp_1"));
+        Assert.Equal(string.Empty, oracle.GenerateReleaseSavepointSql("sp_1"));
+        Assert.Equal("ROLLBACK TO SAVEPOINT sp_1", oracle.GenerateRollbackToSavepointSql("sp_1"));
+
+        foreach (var name in new[] { "sqlite", "postgresql", "mysql", "mariadb", "mssql", "cockroachdb", "duckdb", "snowflake", "h2" })
+        {
+            Assert.Equal(250, _services.DialectRegistry.GetByName(name).MaxBatchInsertRows);
+        }
+
+        Assert.True(sqlite.SupportsNativeUpsert);
+        Assert.True(pg.SupportsNativeUpsert);
+        Assert.True(mysql.SupportsNativeUpsert);
+        Assert.True(duckdb.SupportsNativeUpsert);
+        Assert.False(snowflake.SupportsNativeUpsert);
+    }
+
+    [Fact]
+    public void GenerateUpsertSql_ProducesNativeDialectSql()
+    {
+        var sqlite = _services.DialectRegistry.GetByName("sqlite");
+        var pg = _services.DialectRegistry.GetByName("postgresql");
+        var mysql = _services.DialectRegistry.GetByName("mysql");
+
+        var sqliteUpdate = sqlite.GenerateUpsertSql("users", ["id", "name", "email"], ["id"], ["name", "email"], ["@p0", "@p1", "@p2"]);
+        Assert.Equal("INSERT INTO users (id, name, email) VALUES (@p0, @p1, @p2) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, email = EXCLUDED.email", sqliteUpdate);
+
+        var sqliteNoOp = sqlite.GenerateUpsertSql("users", ["id"], ["id"], [], ["@p0"]);
+        Assert.Equal("INSERT INTO users (id) VALUES (@p0) ON CONFLICT (id) DO NOTHING", sqliteNoOp);
+
+        var pgUpdate = pg.GenerateUpsertSql("public.users", ["id", "name"], ["id"], ["name"], ["@p0", "@p1"]);
+        Assert.Equal("INSERT INTO public.users (id, name) VALUES (@p0, @p1) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name", pgUpdate);
+
+        var mysqlUpdate = mysql.GenerateUpsertSql("users", ["`id`", "`name`"], ["`id`"], ["`name`"], ["@p0", "@p1"]);
+        Assert.Equal("INSERT INTO users (`id`, `name`) VALUES (@p0, @p1) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)", mysqlUpdate);
+
+        var mysqlNoOp = mysql.GenerateUpsertSql("users", ["`id`"], ["`id`"], [], ["@p0"]);
+        Assert.Equal("INSERT IGNORE INTO users (`id`) VALUES (@p0)", mysqlNoOp);
+    }
 }

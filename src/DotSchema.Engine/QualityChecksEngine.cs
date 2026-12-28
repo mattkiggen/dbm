@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DotSchema.Core.Abstractions;
@@ -11,8 +13,49 @@ namespace DotSchema.Engine;
 /// Built-in Liquibase-compatible policy checks engine supporting configurable
 /// <c>--checks-settings-file</c> overrides with zero reflection.
 /// </summary>
-public sealed class QualityChecksEngine
+public sealed partial class QualityChecksEngine
 {
+    private const int MaxCustomRegexCacheSize = 256;
+    private static readonly ConcurrentDictionary<string, Regex> CustomNameRegexCache = new(StringComparer.Ordinal);
+
+    [GeneratedRegex(@"^[a-zA-Z_][a-zA-Z0-9_]*$", RegexOptions.CultureInvariant)]
+    private static partial Regex DefaultObjectNameRegex();
+
+    [GeneratedRegex(@"\bTRUNCATE\s+TABLE\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex TruncateTableRegex();
+
+    [GeneratedRegex(@"\bGRANT\s+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SqlGrantRegex();
+
+    [GeneratedRegex(@"\bREVOKE\s+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SqlRevokeRegex();
+
+    [GeneratedRegex(@"\bSELECT\s+\*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SqlSelectStarRegex();
+
+    [GeneratedRegex(@"\bDROP\s+(SCHEMA|DATABASE)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DropSchemaRegex();
+
+    private static Regex GetObjectNameRegex(string? pattern)
+    {
+        if (string.IsNullOrWhiteSpace(pattern))
+        {
+            return DefaultObjectNameRegex();
+        }
+
+        if (CustomNameRegexCache.TryGetValue(pattern, out var cached))
+        {
+            return cached;
+        }
+
+        var compiled = new Regex(pattern, RegexOptions.CultureInvariant, TimeSpan.FromSeconds(2));
+        if (CustomNameRegexCache.Count < MaxCustomRegexCacheSize)
+        {
+            CustomNameRegexCache.TryAdd(pattern, compiled);
+        }
+
+        return compiled;
+    }
     public sealed class CheckOverride
     {
         public bool? Enabled { get; set; }
@@ -38,6 +81,9 @@ public sealed class QualityChecksEngine
         new("TableCreatedWithoutPrimaryKey", "Table Without Primary Key", "WARN", "changelog,database", "Flags tables created without a primary key.")
     ];
 
+    private static readonly FrozenDictionary<string, PolicyCheckDefinition> BuiltInChecksByName =
+        BuiltInChecks.ToFrozenDictionary(c => c.ShortName, StringComparer.OrdinalIgnoreCase);
+
     public ChecksListResult ListChecks() => new(BuiltInChecks);
 
     public ChecksRunResult Run(
@@ -54,7 +100,7 @@ public sealed class QualityChecksEngine
 
         bool IsEnabled(string shortName, out string severity, out string? pattern)
         {
-            var def = BuiltInChecks.First(c => c.ShortName.Equals(shortName, StringComparison.OrdinalIgnoreCase));
+            var def = BuiltInChecksByName[shortName];
             severity = def.Severity;
             pattern = null;
 
@@ -139,7 +185,7 @@ public sealed class QualityChecksEngine
         if (namingOn)
         {
             activeChecks++;
-            nameRegex = new Regex(string.IsNullOrWhiteSpace(namingPattern) ? "^[a-zA-Z_][a-zA-Z0-9_]*$" : namingPattern, RegexOptions.None, TimeSpan.FromSeconds(2));
+            nameRegex = GetObjectNameRegex(namingPattern);
         }
 
         bool noPkOn = isEnabled("TableCreatedWithoutPrimaryKey", out var noPkSev, out _);
@@ -169,9 +215,18 @@ public sealed class QualityChecksEngine
 
             if (rollbackOn && cs.Rollbacks.Count == 0 && cs.Changes.Count > 0)
             {
-                var missingRollback = cs.Changes.Any(c =>
-                    c is not (EmptyChange or TagDatabaseChange or OutputChange) &&
-                    !autoRollbackGenerator.SupportsAutoRollback(c));
+                var missingRollback = false;
+                for (var i = 0; i < cs.Changes.Count; i++)
+                {
+                    var c = cs.Changes[i];
+                    if (c is not (EmptyChange or TagDatabaseChange or OutputChange) &&
+                        !autoRollbackGenerator.SupportsAutoRollback(c))
+                    {
+                        missingRollback = true;
+                        break;
+                    }
+                }
+
                 if (missingRollback)
                 {
                     findings.Add(new PolicyCheckFinding("ChangeRollbackRequired", rollbackSev, $"ChangeSet '{cs.Key}' has no explicit rollback and cannot be auto-rolled back.", cs.Key));
@@ -192,7 +247,16 @@ public sealed class QualityChecksEngine
 
                 if (noPkOn && change is CreateTableChange ct)
                 {
-                    var hasPk = ct.Columns.Any(c => c.Constraints?.PrimaryKey == true);
+                    var hasPk = false;
+                    for (var i = 0; i < ct.Columns.Count; i++)
+                    {
+                        if (ct.Columns[i].Constraints?.PrimaryKey == true)
+                        {
+                            hasPk = true;
+                            break;
+                        }
+                    }
+
                     if (!hasPk)
                     {
                         findings.Add(new PolicyCheckFinding("TableCreatedWithoutPrimaryKey", noPkSev, $"Table '{ct.TableName}' is created without a primary key.", cs.Key, ct.TableName));
@@ -207,27 +271,27 @@ public sealed class QualityChecksEngine
                 if (change is SqlChange sql)
                 {
                     var text = sql.Sql;
-                    if (truncateOn && ContainsSqlKeyword(text, @"\bTRUNCATE\s+TABLE\b"))
+                    if (truncateOn && TruncateTableRegex().IsMatch(text))
                     {
                         findings.Add(new PolicyCheckFinding("ChangeTruncateTableWarn", truncateSev, $"ChangeSet '{cs.Key}' contains TRUNCATE TABLE.", cs.Key));
                     }
 
-                    if (grantOn && ContainsSqlKeyword(text, @"\bGRANT\s+"))
+                    if (grantOn && SqlGrantRegex().IsMatch(text))
                     {
                         findings.Add(new PolicyCheckFinding("SqlGrantWarn", grantSev, $"ChangeSet '{cs.Key}' contains a GRANT statement.", cs.Key));
                     }
 
-                    if (revokeOn && ContainsSqlKeyword(text, @"\bREVOKE\s+"))
+                    if (revokeOn && SqlRevokeRegex().IsMatch(text))
                     {
                         findings.Add(new PolicyCheckFinding("SqlRevokeWarn", revokeSev, $"ChangeSet '{cs.Key}' contains a REVOKE statement.", cs.Key));
                     }
 
-                    if (selectStarOn && ContainsSqlKeyword(text, @"\bSELECT\s+\*"))
+                    if (selectStarOn && SqlSelectStarRegex().IsMatch(text))
                     {
                         findings.Add(new PolicyCheckFinding("SqlSelectStarWarn", selectStarSev, $"ChangeSet '{cs.Key}' contains SELECT *.", cs.Key));
                     }
 
-                    if (dropSchemaOn && ContainsSqlKeyword(text, @"\bDROP\s+(SCHEMA|DATABASE)\b"))
+                    if (dropSchemaOn && DropSchemaRegex().IsMatch(text))
                     {
                         findings.Add(new PolicyCheckFinding("NoDropSchemaWarn", dropSchemaSev, $"ChangeSet '{cs.Key}' contains DROP SCHEMA/DATABASE.", cs.Key));
                     }
@@ -250,7 +314,7 @@ public sealed class QualityChecksEngine
         if (namingOn)
         {
             activeChecks++;
-            nameRegex = new Regex(string.IsNullOrWhiteSpace(namingPattern) ? "^[a-zA-Z_][a-zA-Z0-9_]*$" : namingPattern, RegexOptions.None, TimeSpan.FromSeconds(2));
+            nameRegex = GetObjectNameRegex(namingPattern);
         }
 
         bool noPkOn = isEnabled("TableCreatedWithoutPrimaryKey", out var noPkSev, out _);
@@ -330,11 +394,11 @@ public sealed class QualityChecksEngine
         }
     }
 
-    private static bool ContainsSqlKeyword(string sql, string pattern) =>
-        Regex.IsMatch(sql, pattern, RegexOptions.IgnoreCase, TimeSpan.FromSeconds(2));
-
     private static bool IsBlockingSeverity(string severity) =>
-        severity.ToUpperInvariant() is "CRITICAL" or "BLOCKER" or "MAJOR" or "ERROR";
+        severity.Equals("CRITICAL", StringComparison.OrdinalIgnoreCase) ||
+        severity.Equals("BLOCKER", StringComparison.OrdinalIgnoreCase) ||
+        severity.Equals("MAJOR", StringComparison.OrdinalIgnoreCase) ||
+        severity.Equals("ERROR", StringComparison.OrdinalIgnoreCase);
 
     private static HashSet<string> ParseScopes(string? scopeCsv)
     {

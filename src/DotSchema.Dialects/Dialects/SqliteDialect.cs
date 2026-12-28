@@ -14,6 +14,17 @@ public sealed class SqliteDialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => true;
     public override bool SupportsSchemas => false;
     public override bool SupportsSequences => false;
+    public override bool SupportsSavepoints => true;
+    public override int MaxBatchInsertRows => 250;
+    public override bool SupportsNativeUpsert => true;
+
+    public override string? GenerateUpsertSql(
+        string qualifiedTable,
+        IReadOnlyList<string> allQuotedColumns,
+        IReadOnlyList<string> pkQuotedColumns,
+        IReadOnlyList<string> updateQuotedColumns,
+        IReadOnlyList<string> valuePlaceholders) =>
+        BuildOnConflictUpsertSql(qualifiedTable, allQuotedColumns, pkQuotedColumns, updateQuotedColumns, valuePlaceholders);
 
     protected override bool SupportsCreateTableIfNotExists => true;
     protected override bool SupportsDropTableIfExists => false;

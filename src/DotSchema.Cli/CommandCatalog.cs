@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 namespace DotSchema.Cli;
 
 internal sealed record CommandMetadata(
@@ -144,9 +146,9 @@ internal static class CommandCatalog
         new(Version, "Utility", "Show DotSchema CLI version", "dotschema version", ["version"])
     ];
 
-    private static readonly Dictionary<string, CommandMetadata> Lookup = BuildLookup();
+    private static readonly FrozenDictionary<string, CommandMetadata> Lookup = BuildLookup();
 
-    private static Dictionary<string, CommandMetadata> BuildLookup()
+    private static FrozenDictionary<string, CommandMetadata> BuildLookup()
     {
         var map = new Dictionary<string, CommandMetadata>(StringComparer.OrdinalIgnoreCase);
         foreach (var cmd in All)
@@ -157,7 +159,7 @@ internal static class CommandCatalog
                 map[alias] = cmd;
             }
         }
-        return map;
+        return map.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     }
 
     public static bool TryResolve(string command, out CommandMetadata? metadata)
@@ -167,7 +169,12 @@ internal static class CommandCatalog
             return true;
         }
 
-        var normalized = command.Replace("_", "-", StringComparison.Ordinal);
+        if (command.IndexOf('_') < 0)
+        {
+            return false;
+        }
+
+        var normalized = command.Replace('_', '-');
         return Lookup.TryGetValue(normalized, out metadata);
     }
 

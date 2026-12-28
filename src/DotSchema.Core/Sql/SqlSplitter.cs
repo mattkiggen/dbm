@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -10,6 +12,16 @@ namespace DotSchema.Core.Sql;
 /// </summary>
 public static class SqlSplitter
 {
+    private const int MaxCacheSize = 256;
+
+    private static readonly SearchValues<char> DefaultLiteralSpecial = SearchValues.Create(";'\"`-/$");
+    private static readonly SearchValues<char> StripCommentsSpecial = SearchValues.Create("-/'\"$");
+    private static readonly SearchValues<char> LineStateSpecial = SearchValues.Create("-/'\"`$");
+    private static readonly SearchValues<char> BlockCommentSpecial = SearchValues.Create("/*");
+    private static readonly ConcurrentDictionary<string, Regex> RegexCache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<char, SearchValues<char>> CustomDelimNoDollarCache = new();
+    private static readonly ConcurrentDictionary<char, SearchValues<char>> CustomDelimWithDollarCache = new();
+
     public static IReadOnlyList<string> Split(
         string sql,
         bool splitStatements = true,
@@ -21,7 +33,7 @@ public static class SqlSplitter
             return [];
         }
 
-        var normalized = sql.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+        var normalized = NormalizeLineEndings(sql);
         var delimiter = string.IsNullOrEmpty(endDelimiter) ? ";" : endDelimiter;
 
         if (!splitStatements)
@@ -29,6 +41,11 @@ public static class SqlSplitter
             var single = stripComments ? StripCommentsOnly(normalized) : normalized;
             var trimmed = single.Trim();
             return trimmed.Length > 0 ? [trimmed] : [];
+        }
+
+        if (delimiter.Length == 1 && delimiter[0] == ';')
+        {
+            return SplitByLiteralDelimiter(normalized, delimiter, stripComments);
         }
 
         if (IsLineDelimiter(delimiter, out var lineToken, out var caseInsensitive))
@@ -44,20 +61,60 @@ public static class SqlSplitter
         return SplitByLiteralDelimiter(normalized, delimiter, stripComments);
     }
 
+    private static string NormalizeLineEndings(string sql)
+    {
+        if (sql.IndexOf('\r') < 0)
+        {
+            return sql;
+        }
+
+        var replaced = sql.Replace("\r\n", "\n", StringComparison.Ordinal);
+        return replaced.IndexOf('\r') < 0 ? replaced : replaced.Replace('\r', '\n');
+    }
+
     private static bool IsLineDelimiter(string delimiter, out string token, out bool caseInsensitive)
     {
-        var unescaped = delimiter.Replace("\\n", "\n", StringComparison.Ordinal).Trim();
-        if (unescaped.Equals("GO", StringComparison.OrdinalIgnoreCase) ||
-            delimiter.Equals("^\\s*GO\\s*$", StringComparison.OrdinalIgnoreCase))
+        if (delimiter.Equals("GO", StringComparison.OrdinalIgnoreCase))
         {
             token = "GO";
             caseInsensitive = true;
             return true;
         }
 
-        if (unescaped.Equals("/", StringComparison.Ordinal) ||
-            delimiter.Equals("^\\s*/\\s*$", StringComparison.Ordinal) ||
+        if (delimiter.Equals("/", StringComparison.Ordinal))
+        {
+            token = "/";
+            caseInsensitive = false;
+            return true;
+        }
+
+        if (delimiter.Equals("^\\s*GO\\s*$", StringComparison.OrdinalIgnoreCase))
+        {
+            token = "GO";
+            caseInsensitive = true;
+            return true;
+        }
+
+        if (delimiter.Equals("^\\s*/\\s*$", StringComparison.Ordinal) ||
             delimiter.Equals("\\n/\\s*\\n|\\n/\\s*$", StringComparison.Ordinal))
+        {
+            token = "/";
+            caseInsensitive = false;
+            return true;
+        }
+
+        var unescaped = delimiter.IndexOf("\\n", StringComparison.Ordinal) >= 0
+            ? delimiter.Replace("\\n", "\n", StringComparison.Ordinal).Trim()
+            : delimiter.Trim();
+
+        if (unescaped.Equals("GO", StringComparison.OrdinalIgnoreCase))
+        {
+            token = "GO";
+            caseInsensitive = true;
+            return true;
+        }
+
+        if (unescaped.Equals("/", StringComparison.Ordinal))
         {
             token = "/";
             caseInsensitive = false;
@@ -86,6 +143,8 @@ public static class SqlSplitter
         var statements = new List<string>();
         var current = new StringBuilder();
         var comparison = caseInsensitive ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var tokenSpan = lineToken.AsSpan();
+        var span = sql.AsSpan();
 
         var inSingleQuote = false;
         var inDoubleQuote = false;
@@ -93,27 +152,39 @@ public static class SqlSplitter
         var blockCommentDepth = 0;
         string? dollarTag = null;
 
-        var lines = sql.Split('\n');
-        for (var lineIdx = 0; lineIdx < lines.Length; lineIdx++)
+        var pos = 0;
+        var len = span.Length;
+        while (pos <= len)
         {
-            var line = lines[lineIdx];
+            var nextNewline = span[pos..].IndexOf('\n');
+            var lineEnd = nextNewline < 0 ? len : pos + nextNewline;
+            var line = span.Slice(pos, lineEnd - pos);
+
             var isTopLevel = !inSingleQuote && !inDoubleQuote && !inBacktick && blockCommentDepth == 0 && dollarTag is null;
 
-            if (isTopLevel && line.Trim().Equals(lineToken, comparison))
+            if (isTopLevel && line.Trim().Equals(tokenSpan, comparison))
             {
                 FlushStatement(current, statements, stripComments);
-                continue;
             }
-
-            if (current.Length > 0)
+            else
             {
-                current.Append('\n');
+                if (current.Length > 0)
+                {
+                    current.Append('\n');
+                }
+
+                current.Append(line);
+
+                // Advance lexical state across the line so delimiters inside quotes/comments/dollar-quotes are ignored.
+                ScanLineState(line, ref inSingleQuote, ref inDoubleQuote, ref inBacktick, ref blockCommentDepth, ref dollarTag);
             }
 
-            current.Append(line);
+            if (nextNewline < 0)
+            {
+                break;
+            }
 
-            // Advance lexical state across the line so delimiters inside quotes/comments/dollar-quotes are ignored.
-            ScanLineState(line, ref inSingleQuote, ref inDoubleQuote, ref inBacktick, ref blockCommentDepth, ref dollarTag);
+            pos = lineEnd + 1;
         }
 
         FlushStatement(current, statements, stripComments);
@@ -123,13 +194,12 @@ public static class SqlSplitter
     private static IReadOnlyList<string> SplitByRegexDelimiter(string sql, string pattern, bool stripComments)
     {
         var prepared = stripComments ? StripCommentsOnly(sql) : sql;
-        var regexPattern = pattern.Replace("\\n", "\n", StringComparison.Ordinal);
-        var regex = new Regex(regexPattern, RegexOptions.Multiline | RegexOptions.IgnoreCase, TimeSpan.FromSeconds(5));
+        var regex = GetOrCreateRegex(pattern);
         var parts = regex.Split(prepared);
         var statements = new List<string>(parts.Length);
-        foreach (var part in parts)
+        for (var i = 0; i < parts.Length; i++)
         {
-            var trimmed = part.Trim();
+            var trimmed = parts[i].Trim();
             if (trimmed.Length > 0)
             {
                 statements.Add(trimmed);
@@ -139,198 +209,206 @@ public static class SqlSplitter
         return statements;
     }
 
+    private static Regex GetOrCreateRegex(string pattern)
+    {
+        if (RegexCache.TryGetValue(pattern, out var cached))
+        {
+            return cached;
+        }
+
+        var regexPattern = pattern.Replace("\\n", "\n", StringComparison.Ordinal);
+        var regex = new Regex(regexPattern, RegexOptions.Multiline | RegexOptions.IgnoreCase, TimeSpan.FromSeconds(5));
+        if (RegexCache.Count < MaxCacheSize)
+        {
+            RegexCache.TryAdd(pattern, regex);
+        }
+
+        return regex;
+    }
+
+    private static SearchValues<char> GetLiteralSearchValues(string delimiter, bool allowDollarQuote)
+    {
+        var first = delimiter[0];
+        if (first == ';' && allowDollarQuote)
+        {
+            return DefaultLiteralSpecial;
+        }
+
+        var cache = allowDollarQuote ? CustomDelimWithDollarCache : CustomDelimNoDollarCache;
+        if (cache.TryGetValue(first, out var cached))
+        {
+            return cached;
+        }
+
+        SearchValues<char> created = allowDollarQuote
+            ? SearchValues.Create([first, '\'', '"', '`', '-', '/', '$'])
+            : SearchValues.Create([first, '\'', '"', '`', '-', '/']);
+
+        if (cache.Count < MaxCacheSize)
+        {
+            cache.TryAdd(first, created);
+        }
+
+        return created;
+    }
+
     private static IReadOnlyList<string> SplitByLiteralDelimiter(string sql, string delimiter, bool stripComments)
     {
         var statements = new List<string>();
-        var current = new StringBuilder();
+        StringBuilder? current = null;
+
+        var span = sql.AsSpan();
+        var delimSpan = delimiter.AsSpan();
+        var delimFirst = delimSpan[0];
+        var delimLen = delimSpan.Length;
+        var allowDollarQuote = delimFirst != '$';
+        var specialChars = GetLiteralSearchValues(delimiter, allowDollarQuote);
 
         var i = 0;
-        var len = sql.Length;
-        var delimLen = delimiter.Length;
+        var stmtStart = 0;
+        var len = span.Length;
 
         while (i < len)
         {
-            var ch = sql[i];
+            var rel = span[i..].IndexOfAny(specialChars);
+            if (rel < 0)
+            {
+                break;
+            }
+
+            i += rel;
+            var ch = span[i];
 
             // Single-line comment --
-            if (ch == '-' && i + 1 < len && sql[i + 1] == '-')
+            if (ch == '-' && i + 1 < len && span[i + 1] == '-')
             {
-                var start = i;
+                var commentStart = i;
                 i += 2;
-                while (i < len && sql[i] != '\n')
+                var nlRel = span[i..].IndexOf('\n');
+                i = nlRel < 0 ? len : i + nlRel;
+
+                if (stripComments)
                 {
-                    i++;
+                    if (commentStart > stmtStart)
+                    {
+                        if (current is not null)
+                        {
+                            current.Append(span.Slice(stmtStart, commentStart - stmtStart));
+                        }
+                        else
+                        {
+                            current = new StringBuilder(Math.Max(64, commentStart - stmtStart));
+                            current.Append(span.Slice(stmtStart, commentStart - stmtStart));
+                        }
+                    }
+
+                    stmtStart = i;
                 }
 
-                if (!stripComments)
+                if (i < len)
                 {
-                    current.Append(sql, start, i - start);
-                }
-
-                if (i < len && sql[i] == '\n')
-                {
-                    current.Append('\n');
-                    i++;
+                    i++; // advance past '\n'
                 }
 
                 continue;
             }
 
             // Block comment /* ... */ (supports nesting)
-            if (ch == '/' && i + 1 < len && sql[i + 1] == '*')
+            if (ch == '/' && i + 1 < len && span[i + 1] == '*')
             {
-                var start = i;
-                var depth = 1;
-                i += 2;
-                while (i < len && depth > 0)
-                {
-                    if (sql[i] == '/' && i + 1 < len && sql[i + 1] == '*')
-                    {
-                        depth++;
-                        i += 2;
-                    }
-                    else if (sql[i] == '*' && i + 1 < len && sql[i + 1] == '/')
-                    {
-                        depth--;
-                        i += 2;
-                    }
-                    else
-                    {
-                        i++;
-                    }
-                }
+                var commentStart = i;
+                i = SkipBlockComment(span, i);
 
-                if (!stripComments)
+                if (stripComments)
                 {
-                    current.Append(sql, start, i - start);
-                }
-                else
-                {
+                    if (current is null)
+                    {
+                        current = new StringBuilder(Math.Max(64, commentStart - stmtStart + 16));
+                    }
+
+                    if (commentStart > stmtStart)
+                    {
+                        current.Append(span.Slice(stmtStart, commentStart - stmtStart));
+                    }
+
                     current.Append(' ');
+                    stmtStart = i;
                 }
 
                 continue;
             }
 
-            // Single-quoted string
-            if (ch == '\'')
+            // Quoted strings/identifiers: '...', "...", `...`
+            if (ch is '\'' or '"' or '`')
             {
-                var start = i;
-                i++;
-                while (i < len)
-                {
-                    if (sql[i] == '\'')
-                    {
-                        if (i + 1 < len && sql[i + 1] == '\'')
-                        {
-                            i += 2;
-                            continue;
-                        }
-
-                        i++;
-                        break;
-                    }
-
-                    i++;
-                }
-
-                current.Append(sql, start, i - start);
-                continue;
-            }
-
-            // Double-quoted identifier
-            if (ch == '"')
-            {
-                var start = i;
-                i++;
-                while (i < len)
-                {
-                    if (sql[i] == '"')
-                    {
-                        if (i + 1 < len && sql[i + 1] == '"')
-                        {
-                            i += 2;
-                            continue;
-                        }
-
-                        i++;
-                        break;
-                    }
-
-                    i++;
-                }
-
-                current.Append(sql, start, i - start);
-                continue;
-            }
-
-            // Backtick-quoted identifier
-            if (ch == '`')
-            {
-                var start = i;
-                i++;
-                while (i < len)
-                {
-                    if (sql[i] == '`')
-                    {
-                        if (i + 1 < len && sql[i + 1] == '`')
-                        {
-                            i += 2;
-                            continue;
-                        }
-
-                        i++;
-                        break;
-                    }
-
-                    i++;
-                }
-
-                current.Append(sql, start, i - start);
+                i = SkipQuoted(span, i, ch);
                 continue;
             }
 
             // PostgreSQL dollar-quoting $$...$$ or $tag$...$tag$
-            if (ch == '$' && !delimiter.StartsWith('$') && TryReadDollarTag(sql, i, out var tag))
+            if (allowDollarQuote && ch == '$' && TryReadDollarTag(span, i, out var tag))
             {
-                var start = i;
                 i += tag.Length;
-                var closeIdx = sql.IndexOf(tag, i, StringComparison.Ordinal);
-                if (closeIdx >= 0)
-                {
-                    i = closeIdx + tag.Length;
-                }
-                else
-                {
-                    i = len;
-                }
-
-                current.Append(sql, start, i - start);
+                var closeRel = span[i..].IndexOf(tag, StringComparison.Ordinal);
+                i = closeRel >= 0 ? i + closeRel + tag.Length : len;
                 continue;
             }
 
             // Check delimiter match
-            if (i + delimLen <= len && sql.AsSpan(i, delimLen).Equals(delimiter.AsSpan(), StringComparison.Ordinal))
+            if (ch == delimFirst && i + delimLen <= len && span.Slice(i, delimLen).Equals(delimSpan, StringComparison.Ordinal))
             {
-                var stmt = current.ToString().Trim();
-                if (stmt.Length > 0)
+                if (current is null)
                 {
-                    statements.Add(stmt);
+                    var slice = span.Slice(stmtStart, i - stmtStart).Trim();
+                    if (!slice.IsEmpty)
+                    {
+                        statements.Add(slice.ToString());
+                    }
+                }
+                else
+                {
+                    if (i > stmtStart)
+                    {
+                        current.Append(span.Slice(stmtStart, i - stmtStart));
+                    }
+
+                    var stmt = current.ToString().Trim();
+                    if (stmt.Length > 0)
+                    {
+                        statements.Add(stmt);
+                    }
+
+                    current.Clear();
                 }
 
-                current.Clear();
                 i += delimLen;
+                stmtStart = i;
                 continue;
             }
 
-            current.Append(ch);
             i++;
         }
 
-        var tail = current.ToString().Trim();
-        if (tail.Length > 0)
+        if (current is null)
         {
-            statements.Add(tail);
+            var tail = span[stmtStart..].Trim();
+            if (!tail.IsEmpty)
+            {
+                statements.Add(tail.ToString());
+            }
+        }
+        else
+        {
+            if (len > stmtStart)
+            {
+                current.Append(span[stmtStart..]);
+            }
+
+            var tail = current.ToString().Trim();
+            if (tail.Length > 0)
+            {
+                statements.Add(tail);
+            }
         }
 
         return statements;
@@ -338,126 +416,151 @@ public static class SqlSplitter
 
     private static string StripCommentsOnly(string sql)
     {
-        var sb = new StringBuilder(sql.Length);
+        var span = sql.AsSpan();
+        StringBuilder? sb = null;
         var i = 0;
-        var len = sql.Length;
+        var chunkStart = 0;
+        var len = span.Length;
 
         while (i < len)
         {
-            var ch = sql[i];
-
-            if (ch == '-' && i + 1 < len && sql[i + 1] == '-')
+            var rel = span[i..].IndexOfAny(StripCommentsSpecial);
+            if (rel < 0)
             {
+                break;
+            }
+
+            i += rel;
+            var ch = span[i];
+
+            if (ch == '-' && i + 1 < len && span[i + 1] == '-')
+            {
+                var commentStart = i;
                 i += 2;
-                while (i < len && sql[i] != '\n')
+                var nlRel = span[i..].IndexOf('\n');
+                i = nlRel < 0 ? len : i + nlRel;
+
+                sb ??= new StringBuilder(len);
+                if (commentStart > chunkStart)
                 {
-                    i++;
+                    sb.Append(span.Slice(chunkStart, commentStart - chunkStart));
                 }
 
-                if (i < len && sql[i] == '\n')
+                chunkStart = i;
+                if (i < len)
                 {
-                    sb.Append('\n');
-                    i++;
+                    i++; // keep '\n'
                 }
 
                 continue;
             }
 
-            if (ch == '/' && i + 1 < len && sql[i + 1] == '*')
+            if (ch == '/' && i + 1 < len && span[i + 1] == '*')
             {
-                var depth = 1;
-                i += 2;
-                while (i < len && depth > 0)
+                var commentStart = i;
+                i = SkipBlockComment(span, i);
+
+                sb ??= new StringBuilder(len);
+                if (commentStart > chunkStart)
                 {
-                    if (sql[i] == '/' && i + 1 < len && sql[i + 1] == '*')
-                    {
-                        depth++;
-                        i += 2;
-                    }
-                    else if (sql[i] == '*' && i + 1 < len && sql[i + 1] == '/')
-                    {
-                        depth--;
-                        i += 2;
-                    }
-                    else
-                    {
-                        i++;
-                    }
+                    sb.Append(span.Slice(chunkStart, commentStart - chunkStart));
                 }
 
                 sb.Append(' ');
+                chunkStart = i;
                 continue;
             }
 
-            if (ch == '\'')
+            if (ch is '\'' or '"')
             {
-                var start = i;
-                i++;
-                while (i < len)
-                {
-                    if (sql[i] == '\'')
-                    {
-                        if (i + 1 < len && sql[i + 1] == '\'')
-                        {
-                            i += 2;
-                            continue;
-                        }
-
-                        i++;
-                        break;
-                    }
-
-                    i++;
-                }
-
-                sb.Append(sql, start, i - start);
+                i = SkipQuoted(span, i, ch);
                 continue;
             }
 
-            if (ch == '"')
+            if (ch == '$' && TryReadDollarTag(span, i, out var tag))
             {
-                var start = i;
-                i++;
-                while (i < len)
-                {
-                    if (sql[i] == '"')
-                    {
-                        if (i + 1 < len && sql[i + 1] == '"')
-                        {
-                            i += 2;
-                            continue;
-                        }
-
-                        i++;
-                        break;
-                    }
-
-                    i++;
-                }
-
-                sb.Append(sql, start, i - start);
-                continue;
-            }
-
-            if (ch == '$' && TryReadDollarTag(sql, i, out var tag))
-            {
-                var start = i;
                 i += tag.Length;
-                var closeIdx = sql.IndexOf(tag, i, StringComparison.Ordinal);
-                i = closeIdx >= 0 ? closeIdx + tag.Length : len;
-                sb.Append(sql, start, i - start);
+                var closeRel = span[i..].IndexOf(tag, StringComparison.Ordinal);
+                i = closeRel >= 0 ? i + closeRel + tag.Length : len;
                 continue;
             }
 
-            sb.Append(ch);
             i++;
+        }
+
+        if (sb is null)
+        {
+            return sql;
+        }
+
+        if (len > chunkStart)
+        {
+            sb.Append(span[chunkStart..]);
         }
 
         return sb.ToString();
     }
 
+    private static int SkipQuoted(ReadOnlySpan<char> span, int start, char quoteChar)
+    {
+        var i = start + 1;
+        var len = span.Length;
+        while (i < len)
+        {
+            var nextRel = span[i..].IndexOf(quoteChar);
+            if (nextRel < 0)
+            {
+                return len;
+            }
+
+            i += nextRel;
+            if (i + 1 < len && span[i + 1] == quoteChar)
+            {
+                i += 2;
+                continue;
+            }
+
+            return i + 1;
+        }
+
+        return len;
+    }
+
+    private static int SkipBlockComment(ReadOnlySpan<char> span, int start)
+    {
+        var depth = 1;
+        var i = start + 2;
+        var len = span.Length;
+        while (i < len && depth > 0)
+        {
+            var rel = span[i..].IndexOfAny(BlockCommentSpecial);
+            if (rel < 0)
+            {
+                return len;
+            }
+
+            i += rel;
+            if (span[i] == '/' && i + 1 < len && span[i + 1] == '*')
+            {
+                depth++;
+                i += 2;
+            }
+            else if (span[i] == '*' && i + 1 < len && span[i + 1] == '/')
+            {
+                depth--;
+                i += 2;
+            }
+            else
+            {
+                i++;
+            }
+        }
+
+        return i;
+    }
+
     private static void ScanLineState(
-        string line,
+        ReadOnlySpan<char> line,
         ref bool inSingleQuote,
         ref bool inDoubleQuote,
         ref bool inBacktick,
@@ -470,6 +573,13 @@ public static class SqlSplitter
         {
             if (blockCommentDepth > 0)
             {
+                var rel = line[i..].IndexOfAny(BlockCommentSpecial);
+                if (rel < 0)
+                {
+                    return;
+                }
+
+                i += rel;
                 if (line[i] == '/' && i + 1 < len && line[i + 1] == '*')
                 {
                     blockCommentDepth++;
@@ -490,107 +600,122 @@ public static class SqlSplitter
 
             if (dollarTag is not null)
             {
-                if (i + dollarTag.Length <= len &&
-                    line.AsSpan(i, dollarTag.Length).Equals(dollarTag.AsSpan(), StringComparison.Ordinal))
+                var closeRel = line[i..].IndexOf(dollarTag.AsSpan(), StringComparison.Ordinal);
+                if (closeRel < 0)
                 {
-                    i += dollarTag.Length;
-                    dollarTag = null;
-                }
-                else
-                {
-                    i++;
+                    return;
                 }
 
+                i += closeRel + dollarTag.Length;
+                dollarTag = null;
                 continue;
             }
 
             if (inSingleQuote)
             {
-                if (line[i] == '\'')
+                var nextRel = line[i..].IndexOf('\'');
+                if (nextRel < 0)
                 {
-                    if (i + 1 < len && line[i + 1] == '\'')
-                    {
-                        i += 2;
-                        continue;
-                    }
-
-                    inSingleQuote = false;
+                    return;
                 }
 
+                i += nextRel;
+                if (i + 1 < len && line[i + 1] == '\'')
+                {
+                    i += 2;
+                    continue;
+                }
+
+                inSingleQuote = false;
                 i++;
                 continue;
             }
 
             if (inDoubleQuote)
             {
-                if (line[i] == '"')
+                var nextRel = line[i..].IndexOf('"');
+                if (nextRel < 0)
                 {
-                    if (i + 1 < len && line[i + 1] == '"')
-                    {
-                        i += 2;
-                        continue;
-                    }
-
-                    inDoubleQuote = false;
+                    return;
                 }
 
+                i += nextRel;
+                if (i + 1 < len && line[i + 1] == '"')
+                {
+                    i += 2;
+                    continue;
+                }
+
+                inDoubleQuote = false;
                 i++;
                 continue;
             }
 
             if (inBacktick)
             {
-                if (line[i] == '`')
+                var nextRel = line[i..].IndexOf('`');
+                if (nextRel < 0)
                 {
-                    if (i + 1 < len && line[i + 1] == '`')
-                    {
-                        i += 2;
-                        continue;
-                    }
-
-                    inBacktick = false;
+                    return;
                 }
 
+                i += nextRel;
+                if (i + 1 < len && line[i + 1] == '`')
+                {
+                    i += 2;
+                    continue;
+                }
+
+                inBacktick = false;
                 i++;
                 continue;
             }
 
-            if (line[i] == '-' && i + 1 < len && line[i + 1] == '-')
+            var specialRel = line[i..].IndexOfAny(LineStateSpecial);
+            if (specialRel < 0)
             {
-                break; // rest of line is comment
+                return;
             }
 
-            if (line[i] == '/' && i + 1 < len && line[i + 1] == '*')
+            i += specialRel;
+            var ch = line[i];
+
+            if (ch == '-' && i + 1 < len && line[i + 1] == '-')
+            {
+                return; // rest of line is comment
+            }
+
+            if (ch == '/' && i + 1 < len && line[i + 1] == '*')
             {
                 blockCommentDepth = 1;
                 i += 2;
                 continue;
             }
 
-            if (line[i] == '\'')
+            if (ch == '\'')
             {
                 inSingleQuote = true;
                 i++;
                 continue;
             }
 
-            if (line[i] == '"')
+            if (ch == '"')
             {
                 inDoubleQuote = true;
                 i++;
                 continue;
             }
 
-            if (line[i] == '`')
+            if (ch == '`')
             {
                 inBacktick = true;
                 i++;
                 continue;
             }
 
-            if (line[i] == '$' && TryReadDollarTag(line, i, out var tag))
+            if (ch == '$' && TryReadDollarTag(line, i, out var tag))
             {
-                dollarTag = tag;
+                dollarTag = tag.ToString();
                 i += tag.Length;
                 continue;
             }
@@ -599,9 +724,9 @@ public static class SqlSplitter
         }
     }
 
-    private static bool TryReadDollarTag(string text, int startIndex, out string tag)
+    private static bool TryReadDollarTag(ReadOnlySpan<char> text, int startIndex, out ReadOnlySpan<char> tag)
     {
-        tag = string.Empty;
+        tag = default;
         if (startIndex >= text.Length || text[startIndex] != '$')
         {
             return false;
@@ -609,7 +734,7 @@ public static class SqlSplitter
 
         if (startIndex + 1 < text.Length && text[startIndex + 1] == '$')
         {
-            tag = "$$";
+            tag = text.Slice(startIndex, 2);
             return true;
         }
 
@@ -627,7 +752,7 @@ public static class SqlSplitter
 
         if (i < text.Length && text[i] == '$')
         {
-            tag = text[startIndex..(i + 1)];
+            tag = text.Slice(startIndex, i + 1 - startIndex);
             return true;
         }
 

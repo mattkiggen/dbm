@@ -15,6 +15,9 @@ public sealed class OracleDialect : BaseSqlDialect
     public override bool SupportsDdlTransactions => false;
     public override bool SupportsSchemas => true;
     public override bool SupportsSequences => true;
+    public override bool SupportsSavepoints => true;
+
+    public override string GenerateReleaseSavepointSql(string savepointName) => string.Empty;
 
     protected override bool SupportsCreateTableIfNotExists => false;
     protected override bool SupportsDropTableIfExists => false;
