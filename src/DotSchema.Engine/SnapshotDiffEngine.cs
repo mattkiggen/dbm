@@ -252,6 +252,7 @@ public sealed class DiffEngine
             {
                 if (!tgtTables.TryGetValue(tableName, out var tTable))
                 {
+                    var inlinedUniqueNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     if (diffTypes.HasFlag(DiffTypes.Tables))
                     {
                         objectChanges.Add(new DiffObjectChange
@@ -261,7 +262,19 @@ public sealed class DiffEngine
                             SchemaName = schemaName,
                             Kind = DiffChangeKind.Missing
                         });
-                        createTables.Add(BuildCreateTableChange(rTable));
+
+                        if (diffTypes.HasFlag(DiffTypes.UniqueConstraints))
+                        {
+                            foreach (var uq in rTable.UniqueConstraints)
+                            {
+                                if (IsInlineableSqliteAutoUnique(uq))
+                                {
+                                    inlinedUniqueNames.Add(uq.Name);
+                                }
+                            }
+                        }
+
+                        createTables.Add(BuildCreateTableChange(rTable, inlinedUniqueNames.Count > 0));
 
                         if (rTable.PrimaryKey is not null && rTable.PrimaryKey.ColumnNames.Count > 1)
                         {
@@ -279,6 +292,11 @@ public sealed class DiffEngine
                     {
                         foreach (var uq in rTable.UniqueConstraints.OrderBy(u => u.Name, StringComparer.OrdinalIgnoreCase))
                         {
+                            if (inlinedUniqueNames.Contains(uq.Name))
+                            {
+                                continue;
+                            }
+
                             addUniques.Add(new AddUniqueConstraintChange
                             {
                                 SchemaName = rTable.SchemaName,
@@ -1025,13 +1043,28 @@ public sealed class DiffEngine
         }
     }
 
-    internal static CreateTableChange BuildCreateTableChange(TableSnapshot table)
+    private static bool IsInlineableSqliteAutoUnique(UniqueConstraintSnapshot uq) =>
+        uq.ColumnNames.Count == 1 && uq.Name.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase);
+
+    internal static CreateTableChange BuildCreateTableChange(TableSnapshot table, bool inlineSqliteUnique = true)
     {
         var pkCols = new HashSet<string>(table.PrimaryKey?.ColumnNames ?? [], StringComparer.OrdinalIgnoreCase);
         var singlePk = pkCols.Count == 1;
+        var inlineUniqueCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (inlineSqliteUnique)
+        {
+            foreach (var uq in table.UniqueConstraints)
+            {
+                if (IsInlineableSqliteAutoUnique(uq))
+                {
+                    inlineUniqueCols.Add(uq.ColumnNames[0]);
+                }
+            }
+        }
+
         var columns = table.Columns
             .OrderBy(c => c.OrdinalPosition)
-            .Select(c => ToColumnConfig(c, singlePk && pkCols.Contains(c.Name), table.PrimaryKey?.Name))
+            .Select(c => ToColumnConfig(c, singlePk && pkCols.Contains(c.Name), table.PrimaryKey?.Name, inlineUniqueCols.Contains(c.Name)))
             .ToList();
 
         return new CreateTableChange
@@ -1065,16 +1098,17 @@ public sealed class DiffEngine
         OnUpdate = fk.OnUpdate
     };
 
-    private static ColumnConfig ToColumnConfig(ColumnSnapshot col, bool isPrimaryKey, string? pkName = null)
+    private static ColumnConfig ToColumnConfig(ColumnSnapshot col, bool isPrimaryKey, string? pkName = null, bool isUnique = false)
     {
         ConstraintsConfig? constraints = null;
-        if (!col.Nullable || isPrimaryKey)
+        if (!col.Nullable || isPrimaryKey || isUnique)
         {
             constraints = new ConstraintsConfig
             {
                 Nullable = col.Nullable ? null : false,
                 PrimaryKey = isPrimaryKey ? true : null,
-                PrimaryKeyName = isPrimaryKey ? pkName : null
+                PrimaryKeyName = isPrimaryKey ? pkName : null,
+                Unique = isUnique ? true : null
             };
         }
 

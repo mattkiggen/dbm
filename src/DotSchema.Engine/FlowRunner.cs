@@ -47,11 +47,12 @@ public sealed class FlowRunner
                     continue;
                 }
 
-                if (action.Type.Equals("liquibase", StringComparison.OrdinalIgnoreCase))
+                if (action.Type.Equals("liquibase", StringComparison.OrdinalIgnoreCase) ||
+                    action.Type.Equals("dotschema", StringComparison.OrdinalIgnoreCase))
                 {
                     if (string.IsNullOrWhiteSpace(action.Command))
                     {
-                        errors.Add($"Stage '{stage.Name}' liquibase action is missing 'cmd'.");
+                        errors.Add($"Stage '{stage.Name}' {action.Type} action is missing 'cmd'.");
                     }
                     else if (!SupportedCommands.Contains(action.Command.Trim()))
                     {

@@ -210,7 +210,11 @@ public sealed class SqliteDialect : BaseSqlDialect
     {
         var q = context.QuotingStrategy;
         var table = FormatQualifiedObject(change.CatalogName, change.SchemaName, change.TableName, context);
-        var idxName = QuoteIdentifier(!string.IsNullOrWhiteSpace(change.ConstraintName) ? change.ConstraintName : $"UQ_{change.TableName}_{change.ColumnNames.Replace(',', '_').Replace(" ", "", StringComparison.Ordinal)}", q);
+        var rawName = !string.IsNullOrWhiteSpace(change.ConstraintName) &&
+                      !change.ConstraintName.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase)
+            ? change.ConstraintName
+            : $"UQ_{change.TableName}_{change.ColumnNames.Replace(',', '_').Replace(" ", "", StringComparison.Ordinal)}";
+        var idxName = QuoteIdentifier(rawName, q);
         var cols = string.Join(", ", SqlDialectHelpers.SplitColumnList(change.ColumnNames).Select(c => QuoteIdentifier(c, q)));
         return [new SqlStatement($"CREATE UNIQUE INDEX {idxName} ON {table}({cols})")];
     }

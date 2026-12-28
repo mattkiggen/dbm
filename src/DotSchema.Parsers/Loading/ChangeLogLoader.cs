@@ -134,9 +134,8 @@ public sealed class ChangeLogLoader : IChangeLogLoader
             var effectiveLogicalPath = inheritedLogicalFilePath ?? parsed.LogicalFilePath;
 
             var collectedChangeSets = new List<ChangeSet>();
-            var collectedModifySql = new List<ModifySqlRule>(parsed.ModifySqlRules);
 
-            // Local changesets in this file
+            // Local changesets in this file (ApplyInheritance scopes this file's modifySql rules onto them)
             foreach (var cs in parsed.ChangeSets)
             {
                 collectedChangeSets.Add(ApplyInheritance(
@@ -185,7 +184,6 @@ public sealed class ChangeLogLoader : IChangeLogLoader
                     isRoot: false);
 
                 collectedChangeSets.AddRange(child.ChangeSets);
-                collectedModifySql.AddRange(child.ModifySqlRules);
             }
 
             // <includeAll> directives
@@ -233,7 +231,6 @@ public sealed class ChangeLogLoader : IChangeLogLoader
                         isRoot: false);
 
                     collectedChangeSets.AddRange(child.ChangeSets);
-                    collectedModifySql.AddRange(child.ModifySqlRules);
                 }
             }
 
@@ -250,7 +247,7 @@ public sealed class ChangeLogLoader : IChangeLogLoader
                 ChangeSets = collectedChangeSets,
                 Includes = parsed.Includes,
                 IncludeAlls = parsed.IncludeAlls,
-                ModifySqlRules = collectedModifySql
+                ModifySqlRules = []
             };
         }
         finally

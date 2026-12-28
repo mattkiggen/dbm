@@ -87,7 +87,7 @@ public sealed class FlowFileParser : IFlowFileParser
         return new FlowAction
         {
             Type = type,
-            Command = node.GetString("command"),
+            Command = node.GetString("command") ?? node.GetString("cmd"),
             CmdArgs = ReadStringMap(node.GetProperty("cmdArgs")),
             GlobalArgs = ReadStringMap(node.GetProperty("globalArgs")),
             IfCondition = node.GetString("if") ?? node.GetString("ifCondition")

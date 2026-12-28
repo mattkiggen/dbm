@@ -196,6 +196,45 @@ public sealed class RollbackDiffDocsChecksFlowTests
         // diff-types filtering
         var tablesOnly = diffEngine.Compare(refSnap, tgtSnap, DiffTypes.Tables);
         Assert.All(tablesOnly.Changes, c => Assert.Equal("table", c.ObjectType));
+
+        // SQLite autoindex single-column unique constraints should be inlined on CreateTableChange without redundant AddUniqueConstraintChange
+        var sqliteRef = new DatabaseSnapshot
+        {
+            DatabaseProductName = "SQLite",
+            DialectName = "sqlite",
+            Schemas =
+            [
+                new SchemaSnapshot
+                {
+                    Name = "main",
+                    Tables =
+                    [
+                        new TableSnapshot
+                        {
+                            Name = "customers",
+                            Columns =
+                            [
+                                new ColumnSnapshot { Name = "id", DataType = "INTEGER", Nullable = false, OrdinalPosition = 1 },
+                                new ColumnSnapshot { Name = "email", DataType = "TEXT", Nullable = false, OrdinalPosition = 2 }
+                            ],
+                            PrimaryKey = new PrimaryKeySnapshot { TableName = "customers", ColumnNames = ["id"] },
+                            UniqueConstraints =
+                            [
+                                new UniqueConstraintSnapshot { Name = "sqlite_autoindex_customers_1", TableName = "customers", ColumnNames = ["email"] },
+                                new UniqueConstraintSnapshot { Name = "uq_custom", TableName = "customers", ColumnNames = ["id", "email"] }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        };
+        var emptySqlite = new DatabaseSnapshot { DatabaseProductName = "empty", DialectName = "sqlite" };
+        var sqliteDiff = diffEngine.Compare(sqliteRef, emptySqlite, DiffTypes.AllSchema);
+        var createCustomers = Assert.IsType<CreateTableChange>(sqliteDiff.GeneratedChanges.Single(c => c is CreateTableChange));
+        Assert.True(createCustomers.Columns.Single(c => c.Name == "email").Constraints?.Unique);
+        var uniqueChanges = sqliteDiff.GeneratedChanges.OfType<AddUniqueConstraintChange>().ToList();
+        Assert.Single(uniqueChanges);
+        Assert.Equal("uq_custom", uniqueChanges[0].ConstraintName);
     }
 
     [Fact]
@@ -412,5 +451,51 @@ public sealed class RollbackDiffDocsChecksFlowTests
         {
             if (File.Exists(outFile)) File.Delete(outFile);
         }
+    }
+
+    [Fact]
+    public async Task FlowValidate_AcceptsDotSchemaType_And_ApplyCredentialsForwardsUsernamePassword()
+    {
+        var runner = new FlowRunner();
+        var flow = new FlowFile
+        {
+            FilePath = "flow.yaml",
+            Stages =
+            [
+                new FlowStage
+                {
+                    Name = "main",
+                    Actions = [new FlowAction { Type = "dotschema", Command = "validate" }]
+                }
+            ]
+        };
+        var val = runner.Validate(flow);
+        Assert.True(val.IsValid);
+
+        // Verify OpenConnectionAsync forwards credentials without overriding existing keys or touching offline URLs
+        var h = new EngineTestHarness();
+
+        await h.Service.HistoryAsync(h.Config() with { Url = "offline:postgresql?changeLogFile=cl.csv", Dialect = "postgresql", Username = "u", Password = "p" });
+        Assert.Equal("offline:postgresql?changeLogFile=cl.csv", h.Connection.ConnectionString);
+
+        await h.Service.HistoryAsync(h.Config() with { Url = "jdbc:postgresql://localhost:5432/app", Dialect = "postgresql", Username = "alice", Password = "s3cr3t" });
+        Assert.Equal("jdbc:postgresql://localhost:5432/app?user=alice&password=s3cr3t", h.Connection.ConnectionString);
+
+        await h.Service.HistoryAsync(h.Config() with { Url = "jdbc:postgresql://localhost:5432/app?sslmode=require", Dialect = "postgresql", Username = "u", Password = "p" });
+        Assert.Equal("jdbc:postgresql://localhost:5432/app?sslmode=require&user=u&password=p", h.Connection.ConnectionString);
+
+        await h.Service.HistoryAsync(h.Config() with { Url = "jdbc:postgresql://localhost:5432/app?user=existing&password=secret", Dialect = "postgresql", Username = "u", Password = "p" });
+        Assert.Equal("jdbc:postgresql://localhost:5432/app?user=existing&password=secret", h.Connection.ConnectionString);
+
+        await h.Service.HistoryAsync(h.Config() with { Url = "jdbc:sqlserver://localhost:1433;databaseName=db", Dialect = "mssql", Username = "sa", Password = "pw" });
+        Assert.Equal("jdbc:sqlserver://localhost:1433;databaseName=db;user=sa;password=pw", h.Connection.ConnectionString);
+
+        h.Dialect.Name = "postgresql";
+        await h.Service.HistoryAsync(h.Config() with { Url = "Host=localhost;Database=db", Dialect = "postgresql", Username = "u", Password = "p" });
+        Assert.Equal("Host=localhost;Database=db;Username=u;Password=p", h.Connection.ConnectionString);
+
+        h.Dialect.Name = "mysql";
+        await h.Service.HistoryAsync(h.Config() with { Url = "Server=localhost;Database=db", Dialect = "mysql", Username = "u", Password = "p" });
+        Assert.Equal("Server=localhost;Database=db;User Id=u;Password=p", h.Connection.ConnectionString);
     }
 }

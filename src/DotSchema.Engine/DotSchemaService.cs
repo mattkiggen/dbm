@@ -844,11 +844,136 @@ public sealed class DotSchemaService : IDotSchemaService
         }
 
         var dialect = ResolveDialect(config);
-        var driver = _dialects.DriverRegistry.GetDriver(config.Url, config.Dialect ?? dialect.Name);
+        var effectiveUrl = ApplyCredentials(config.Url, config.Username, config.Password, dialect.Name);
+        var driver = _dialects.DriverRegistry.GetDriver(effectiveUrl, config.Dialect ?? dialect.Name);
         var introspector = _dialects.IntrospectorRegistry.GetByDialect(dialect.Name);
-        var connection = driver.CreateConnection(config.Url);
+        var connection = driver.CreateConnection(effectiveUrl);
         await connection.OpenAsync(ct);
         return (dialect, introspector, connection);
+    }
+
+    internal static string ApplyCredentials(string url, string? username, string? password, string dialectName)
+    {
+        var hasUser = !string.IsNullOrEmpty(username);
+        var hasPass = !string.IsNullOrEmpty(password);
+        if (!hasUser && !hasPass)
+        {
+            return url;
+        }
+
+        var trimmed = url.Trim();
+        if (trimmed.StartsWith("offline:", StringComparison.OrdinalIgnoreCase))
+        {
+            return url;
+        }
+
+        if (trimmed.StartsWith("jdbc:", StringComparison.OrdinalIgnoreCase))
+        {
+            if (trimmed.StartsWith("jdbc:sqlserver:", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("jdbc:mssql:", StringComparison.OrdinalIgnoreCase))
+            {
+                var sb = new StringBuilder(trimmed);
+                if (hasUser && !HasConnectionKey(trimmed, ';', "user", "username", "uid"))
+                {
+                    if (!trimmed.EndsWith(';')) sb.Append(';');
+                    sb.Append("user=").Append(username);
+                }
+
+                if (hasPass && !HasConnectionKey(trimmed, ';', "password", "pwd"))
+                {
+                    if (sb[^1] != ';') sb.Append(';');
+                    sb.Append("password=").Append(password);
+                }
+
+                return sb.ToString();
+            }
+
+            if (trimmed.StartsWith("jdbc:sqlite:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!hasPass || HasConnectionKey(trimmed, '&', "password", "pwd"))
+                {
+                    return url;
+                }
+
+                var sep = trimmed.Contains('?') ? '&' : '?';
+                return $"{trimmed}{sep}password={Uri.EscapeDataString(password!)}";
+            }
+
+            if (trimmed.StartsWith("jdbc:oracle:", StringComparison.OrdinalIgnoreCase))
+            {
+                return url;
+            }
+
+            var jdbcParts = new List<string>(2);
+            if (hasUser && !HasConnectionKey(trimmed, '&', "user", "username", "uid"))
+            {
+                jdbcParts.Add($"user={Uri.EscapeDataString(username!)}");
+            }
+
+            if (hasPass && !HasConnectionKey(trimmed, '&', "password", "pwd"))
+            {
+                jdbcParts.Add($"password={Uri.EscapeDataString(password!)}");
+            }
+
+            if (jdbcParts.Count == 0)
+            {
+                return url;
+            }
+
+            var separator = trimmed.Contains('?') ? '&' : '?';
+            return $"{trimmed}{separator}{string.Join('&', jdbcParts)}";
+        }
+
+        // Native ADO.NET connection string
+        var nativeSb = new StringBuilder(trimmed);
+        if (hasUser && !HasConnectionKey(trimmed, ';', "user", "username", "user id", "userid", "uid"))
+        {
+            if (nativeSb.Length > 0 && nativeSb[^1] != ';') nativeSb.Append(';');
+            var userKey = dialectName.Equals("postgresql", StringComparison.OrdinalIgnoreCase) ||
+                          dialectName.Equals("cockroachdb", StringComparison.OrdinalIgnoreCase)
+                ? "Username"
+                : "User Id";
+            nativeSb.Append(userKey).Append('=').Append(username);
+        }
+
+        if (hasPass && !HasConnectionKey(trimmed, ';', "password", "pwd"))
+        {
+            if (nativeSb.Length > 0 && nativeSb[^1] != ';') nativeSb.Append(';');
+            nativeSb.Append("Password=").Append(password);
+        }
+
+        return nativeSb.ToString();
+    }
+
+    private static bool HasConnectionKey(string connectionString, char separator, params string[] keys)
+    {
+        var searchRegion = connectionString;
+        if (separator == '&')
+        {
+            var qIdx = connectionString.IndexOf('?');
+            if (qIdx < 0)
+            {
+                return false;
+            }
+
+            searchRegion = connectionString[(qIdx + 1)..];
+        }
+
+        foreach (var segment in searchRegion.Split(separator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var eqIdx = segment.IndexOf('=');
+            if (eqIdx <= 0) continue;
+            var key = segment[..eqIdx].Trim();
+            foreach (var candidate in keys)
+            {
+                if (key.Equals(candidate, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private IDatabaseDialect ResolveDialect(DotSchemaConfiguration config)

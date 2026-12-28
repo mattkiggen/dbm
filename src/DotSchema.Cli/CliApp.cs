@@ -367,14 +367,16 @@ public sealed class CliApp
                     return 0;
                 }
 
-                var runRes = await _service.ChecksRunAsync(new ChecksRunRequest(cfg, options.ChecksScope, format ?? "text"), ct).ConfigureAwait(false);
+                var checksCfg = WithChecksSettingsFile(cfg, options.ChecksSettingsFile);
+                var runRes = await _service.ChecksRunAsync(new ChecksRunRequest(checksCfg, options.ChecksScope, format ?? "text"), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatChecksRun(runRes, format), cfg.OutputFile).ConfigureAwait(false);
                 return runRes.Passed ? 0 : 1;
             }
 
             case CommandCatalog.ChecksRun:
             {
-                var runRes = await _service.ChecksRunAsync(new ChecksRunRequest(cfg, options.ChecksScope, format ?? "text"), ct).ConfigureAwait(false);
+                var checksCfg = WithChecksSettingsFile(cfg, options.ChecksSettingsFile);
+                var runRes = await _service.ChecksRunAsync(new ChecksRunRequest(checksCfg, options.ChecksScope, format ?? "text"), ct).ConfigureAwait(false);
                 await WriteOutputAsync(OutputFormatter.FormatChecksRun(runRes, format), cfg.OutputFile).ConfigureAwait(false);
                 return runRes.Passed ? 0 : 1;
             }
@@ -524,6 +526,20 @@ public sealed class CliApp
         await _stdout.WriteLineAsync($"  Created: {propsPath}").ConfigureAwait(false);
         await _stdout.WriteLineAsync($"  Created: {changelogPath}").ConfigureAwait(false);
         return 0;
+    }
+
+    private static DotSchemaConfiguration WithChecksSettingsFile(DotSchemaConfiguration cfg, string? checksSettingsFile)
+    {
+        if (string.IsNullOrWhiteSpace(checksSettingsFile))
+        {
+            return cfg;
+        }
+
+        var props = new Dictionary<string, string>(cfg.ChangeLogProperties, StringComparer.Ordinal)
+        {
+            ["checks-settings-file"] = checksSettingsFile
+        };
+        return cfg with { ChangeLogProperties = props };
     }
 
     private static int RequireCount(CliOptions options)

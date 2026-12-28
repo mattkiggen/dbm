@@ -64,6 +64,55 @@ public sealed class OfflineDriverAndLiveSqliteTests
     }
 
     [Fact]
+    public async Task OfflineDriver_HandlesQuotedIdentifiersInMaxUpdateAndDelete()
+    {
+        var tempCsv = Path.Combine(Path.GetTempPath(), $"dotschema_offline_q_{Guid.NewGuid():N}.csv");
+        try
+        {
+            await using var conn = new OfflineDatabaseConnection($"offline:postgresql?changeLogFile={tempCsv}&outputLiquibaseSql=all");
+            await conn.OpenAsync();
+
+            await conn.ExecuteNonQueryAsync("INSERT INTO \"DATABASECHANGELOG\" (\"ID\", \"AUTHOR\", \"FILENAME\", \"ORDEREXECUTED\", \"EXECTYPE\", \"MD5SUM\") VALUES ('001', 'dev', 'cl.xml', 1, 'EXECUTED', '9:aaa')");
+            await conn.ExecuteNonQueryAsync("INSERT INTO \"DATABASECHANGELOG\" (\"ID\", \"AUTHOR\", \"FILENAME\", \"ORDEREXECUTED\", \"EXECTYPE\", \"MD5SUM\") VALUES ('002', 'dev', 'cl.xml', 2, 'EXECUTED', '9:bbb')");
+
+            Assert.Equal(2, await conn.ExecuteScalarAsync("SELECT MAX(\"ORDEREXECUTED\") FROM \"DATABASECHANGELOG\""));
+            Assert.Equal(2, await conn.ExecuteScalarAsync("SELECT MAX(`ORDEREXECUTED`) FROM `DATABASECHANGELOG`"));
+            Assert.Equal(2, await conn.ExecuteScalarAsync("SELECT MAX([ORDEREXECUTED]) FROM [DATABASECHANGELOG]"));
+
+            await conn.ExecuteNonQueryAsync("UPDATE \"DATABASECHANGELOG\" SET \"TAG\" = 'v1.0', \"MD5SUM\" = '9:xyz' WHERE \"ID\" = '001' AND \"AUTHOR\" = 'dev' AND \"FILENAME\" = 'cl.xml'");
+            var tagged = await conn.ExecuteQueryAsync("SELECT * FROM \"DATABASECHANGELOG\"");
+            Assert.Equal("v1.0", tagged.GetString(0, "TAG"));
+            Assert.Equal("9:xyz", tagged.GetString(0, "MD5SUM"));
+            Assert.Null(tagged.GetString(1, "TAG"));
+            Assert.Equal("9:bbb", tagged.GetString(1, "MD5SUM"));
+
+            await conn.ExecuteNonQueryAsync("UPDATE \"DATABASECHANGELOG\" SET \"MD5SUM\" = NULL");
+            var cleared = await conn.ExecuteQueryAsync("SELECT * FROM \"DATABASECHANGELOG\"");
+            Assert.Null(cleared.GetString(0, "MD5SUM"));
+            Assert.Null(cleared.GetString(1, "MD5SUM"));
+
+            await conn.ExecuteNonQueryAsync("DELETE FROM \"DATABASECHANGELOG\" WHERE \"ID\" = '001' AND \"AUTHOR\" = 'dev' AND \"FILENAME\" = 'cl.xml'");
+            var remaining = await conn.ExecuteQueryAsync("SELECT * FROM \"DATABASECHANGELOG\"");
+            Assert.Single(remaining.Rows);
+            Assert.Equal("002", remaining.GetString(0, "ID"));
+            await conn.ExecuteNonQueryAsync("INSERT INTO \"DATABASECHANGELOG\" (\"ID\", \"AUTHOR\", \"FILENAME\", \"DATEEXECUTED\", \"ORDEREXECUTED\", \"EXECTYPE\", \"MD5SUM\") VALUES ('003', 'dev', 'cl.xml', TO_TIMESTAMP('2026-12-28 21:25:00', 'YYYY-MM-DD HH24:MI:SS'), 3, 'EXECUTED', '9:ccc')");
+            var withOraDate = await conn.ExecuteQueryAsync("SELECT * FROM \"DATABASECHANGELOG\"");
+            Assert.Equal(2, withOraDate.Rows.Count);
+            Assert.Equal("003", withOraDate.GetString(1, "ID"));
+            Assert.Equal("3", withOraDate.GetString(1, "ORDEREXECUTED"));
+            Assert.Equal("EXECUTED", withOraDate.GetString(1, "EXECTYPE"));
+            Assert.Equal("9:ccc", withOraDate.GetString(1, "MD5SUM"));
+        }
+        finally
+        {
+            if (File.Exists(tempCsv))
+            {
+                File.Delete(tempCsv);
+            }
+        }
+    }
+
+    [Fact]
     public async Task LiveSqlite_TransactionsParameterizedQueriesAndFullIntrospection()
     {
         var services = DotSchemaDialectsFactory.Create();
@@ -76,6 +125,7 @@ public sealed class OfflineDriverAndLiveSqliteTests
             CREATE TABLE users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 email TEXT NOT NULL UNIQUE,
+                role TEXT DEFAULT 'standard',
                 age INTEGER DEFAULT 18 CHECK (age >= 0)
             )
             """);
@@ -112,8 +162,9 @@ public sealed class OfflineDriverAndLiveSqliteTests
         var schema = Assert.Single(snapshot.Schemas);
 
         var users = schema.Tables.Single(t => t.Name == "users");
-        Assert.Equal(3, users.Columns.Count);
+        Assert.Equal(4, users.Columns.Count);
         Assert.True(users.Columns.Single(c => c.Name == "id").AutoIncrement);
+        Assert.Equal("standard", users.Columns.Single(c => c.Name == "role").DefaultValue);
         Assert.Equal("18", users.Columns.Single(c => c.Name == "age").DefaultValue);
         Assert.NotNull(users.PrimaryKey);
         Assert.Single(users.UniqueConstraints);
@@ -131,6 +182,9 @@ public sealed class OfflineDriverAndLiveSqliteTests
 
         var view = Assert.Single(schema.Views);
         Assert.Equal("v_user_orders", view.Name);
+        Assert.NotNull(view.Definition);
+        Assert.StartsWith("SELECT", view.Definition.TrimStart(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("CREATE VIEW", view.Definition, StringComparison.OrdinalIgnoreCase);
 
         // Exists helpers
         Assert.True(await introspector.TableExistsAsync(conn, null, "USERS"));

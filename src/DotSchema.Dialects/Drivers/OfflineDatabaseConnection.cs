@@ -166,7 +166,7 @@ public sealed class OfflineDatabaseConnection : IDatabaseConnection
 
         if (upper.Contains("DATABASECHANGELOG", StringComparison.Ordinal))
         {
-            if (upper.Contains("MAX(ORDEREXECUTED)", StringComparison.Ordinal))
+            if (Regex.IsMatch(upper, @"MAX\s*\(\s*[""`\[]?ORDEREXECUTED[""`\]]?\s*\)", RegexOptions.None, TimeSpan.FromSeconds(1)))
             {
                 var max = _changeLogRows
                     .Select(r => int.TryParse(r.GetValueOrDefault("ORDEREXECUTED"), out var n) ? n : 0)
@@ -294,7 +294,7 @@ public sealed class OfflineDatabaseConnection : IDatabaseConnection
     private void ApplyUpdate(string sql, IReadOnlyList<SqlParameterValue>? parameters)
     {
         var upper = sql.ToUpperInvariant();
-        if (upper.Contains("MD5SUM = NULL", StringComparison.Ordinal) || upper.Contains("MD5SUM=NULL", StringComparison.Ordinal))
+        if (Regex.IsMatch(upper, @"[""`\[]?MD5SUM[""`\]]?\s*=\s*NULL\b", RegexOptions.None, TimeSpan.FromSeconds(1)))
         {
             foreach (var r in _changeLogRows)
             {
@@ -304,11 +304,12 @@ public sealed class OfflineDatabaseConnection : IDatabaseConnection
             return;
         }
 
-        var id = GetParamString(parameters, "id") ?? ExtractQuotedCondition(sql, "ID");
-        var author = GetParamString(parameters, "author") ?? ExtractQuotedCondition(sql, "AUTHOR");
-        var filename = GetParamString(parameters, "filename") ?? ExtractQuotedCondition(sql, "FILENAME");
-        var tag = GetParamString(parameters, "tag");
-        var md5 = GetParamString(parameters, "md5sum");
+        var (setClause, whereClause) = SplitSetAndWhere(sql);
+        var id = GetParamString(parameters, "id") ?? ExtractQuotedCondition(whereClause, "ID");
+        var author = GetParamString(parameters, "author") ?? ExtractQuotedCondition(whereClause, "AUTHOR");
+        var filename = GetParamString(parameters, "filename") ?? ExtractQuotedCondition(whereClause, "FILENAME");
+        var tag = GetParamString(parameters, "tag") ?? ExtractQuotedCondition(setClause, "TAG");
+        var md5 = GetParamString(parameters, "md5sum") ?? ExtractQuotedCondition(setClause, "MD5SUM");
 
         foreach (var r in _changeLogRows)
         {
@@ -334,9 +335,11 @@ public sealed class OfflineDatabaseConnection : IDatabaseConnection
 
     private void ApplyDelete(string sql, IReadOnlyList<SqlParameterValue>? parameters)
     {
-        var id = GetParamString(parameters, "id") ?? ExtractQuotedCondition(sql, "ID");
-        var author = GetParamString(parameters, "author") ?? ExtractQuotedCondition(sql, "AUTHOR");
-        var filename = GetParamString(parameters, "filename") ?? ExtractQuotedCondition(sql, "FILENAME");
+        var whereIdx = FindTopLevelKeyword(sql, "WHERE");
+        var whereClause = whereIdx >= 0 ? sql[(whereIdx + "WHERE".Length)..] : string.Empty;
+        var id = GetParamString(parameters, "id") ?? ExtractQuotedCondition(whereClause, "ID");
+        var author = GetParamString(parameters, "author") ?? ExtractQuotedCondition(whereClause, "AUTHOR");
+        var filename = GetParamString(parameters, "filename") ?? ExtractQuotedCondition(whereClause, "FILENAME");
 
         if (id is null && author is null && filename is null)
         {
@@ -459,6 +462,7 @@ public sealed class OfflineDatabaseConnection : IDatabaseConnection
         var result = new List<string>();
         var sb = new StringBuilder();
         var inQuote = false;
+        var parenDepth = 0;
         for (var i = 0; i < valuesExpr.Length; i++)
         {
             var c = valuesExpr[i];
@@ -475,7 +479,17 @@ public sealed class OfflineDatabaseConnection : IDatabaseConnection
                     inQuote = !inQuote;
                 }
             }
-            else if (c == ',' && !inQuote)
+            else if (!inQuote && c == '(')
+            {
+                parenDepth++;
+                sb.Append(c);
+            }
+            else if (!inQuote && c == ')' && parenDepth > 0)
+            {
+                parenDepth--;
+                sb.Append(c);
+            }
+            else if (c == ',' && !inQuote && parenDepth == 0)
             {
                 result.Add(sb.ToString());
                 sb.Clear();
@@ -515,9 +529,78 @@ public sealed class OfflineDatabaseConnection : IDatabaseConnection
         return null;
     }
 
+    private static (string SetClause, string WhereClause) SplitSetAndWhere(string sql)
+    {
+        var setIdx = FindTopLevelKeyword(sql, "SET");
+        var whereIdx = FindTopLevelKeyword(sql, "WHERE");
+        var setStart = setIdx >= 0 ? setIdx + "SET".Length : 0;
+        var setEnd = whereIdx >= 0 ? whereIdx : sql.Length;
+        var setClause = setStart <= setEnd ? sql[setStart..setEnd] : string.Empty;
+        var whereClause = whereIdx >= 0 ? sql[(whereIdx + "WHERE".Length)..] : string.Empty;
+        return (setClause, whereClause);
+    }
+
+    private static int FindTopLevelKeyword(string sql, string keyword)
+    {
+        var inSingle = false;
+        var inDouble = false;
+        var inBacktick = false;
+        for (var i = 0; i < sql.Length; i++)
+        {
+            var c = sql[i];
+            if (inSingle)
+            {
+                if (c == '\'' && i + 1 < sql.Length && sql[i + 1] == '\'') i++;
+                else if (c == '\'') inSingle = false;
+                continue;
+            }
+
+            if (inDouble)
+            {
+                if (c == '"' && i + 1 < sql.Length && sql[i + 1] == '"') i++;
+                else if (c == '"') inDouble = false;
+                continue;
+            }
+
+            if (inBacktick)
+            {
+                if (c == '`' && i + 1 < sql.Length && sql[i + 1] == '`') i++;
+                else if (c == '`') inBacktick = false;
+                continue;
+            }
+
+            if (c == '\'') { inSingle = true; continue; }
+            if (c == '"') { inDouble = true; continue; }
+            if (c == '`') { inBacktick = true; continue; }
+
+            if (i + keyword.Length <= sql.Length &&
+                sql.AsSpan(i, keyword.Length).Equals(keyword.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                var beforeOk = i == 0 || (!char.IsLetterOrDigit(sql[i - 1]) && sql[i - 1] != '_');
+                var afterIdx = i + keyword.Length;
+                var afterOk = afterIdx >= sql.Length || (!char.IsLetterOrDigit(sql[afterIdx]) && sql[afterIdx] != '_');
+                if (beforeOk && afterOk)
+                {
+                    return i;
+                }
+            }
+        }
+
+        return -1;
+    }
+
     private static string? ExtractQuotedCondition(string sql, string columnName)
     {
-        var match = Regex.Match(sql, $@"\b{columnName}\s*=\s*'((?:''|[^'])*)'", RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
+        if (string.IsNullOrEmpty(sql))
+        {
+            return null;
+        }
+
+        var match = Regex.Match(
+            sql,
+            $@"(?:^|[^A-Za-z0-9_])[""`\[]?{Regex.Escape(columnName)}[""`\]]?\s*=\s*'((?:''|[^'])*)'",
+            RegexOptions.IgnoreCase,
+            TimeSpan.FromSeconds(1));
         return match.Success ? match.Groups[1].Value.Replace("''", "'", StringComparison.Ordinal) : null;
     }
 

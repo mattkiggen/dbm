@@ -280,4 +280,53 @@ public sealed class LoaderAndFormatsTests : IDisposable
         Assert.NotNull(flow.EndStage);
         Assert.Equal("status", flow.EndStage!.Actions[0].Command);
     }
+
+    [Fact]
+    public void FlowFileParser_SupportsCmdAlias()
+    {
+        var parser = new FlowFileParser();
+        const string yaml = """
+            stages:
+              default:
+                actions:
+                  - type: liquibase
+                    cmd: update
+            """;
+
+        var flow = parser.Parse(yaml, "cmd.flow.yaml");
+        Assert.Equal("update", flow.Stages[0].Actions[0].Command);
+    }
+
+    [Fact]
+    public void ChangeLogLoader_ScopesModifySqlToLocalChangeSetsWithoutDuplicatingOrLeaking()
+    {
+        File.WriteAllText(Path.Combine(_tempDir, "parent.xml"), """
+            <databaseChangeLog>
+                <modifySql><append value=" /* parent */"/></modifySql>
+                <changeSet id="p1" author="dev">
+                    <sql>SELECT 1;</sql>
+                </changeSet>
+                <include file="child.xml" relativeToChangelogFile="true"/>
+            </databaseChangeLog>
+            """);
+
+        File.WriteAllText(Path.Combine(_tempDir, "child.xml"), """
+            <databaseChangeLog>
+                <modifySql><append value=" /* child */"/></modifySql>
+                <changeSet id="c1" author="dev">
+                    <sql>SELECT 2;</sql>
+                </changeSet>
+            </databaseChangeLog>
+            """);
+
+        var services = DotSchemaParsersFactory.Create(_tempDir);
+        var loaded = services.ChangeLogLoader.Load("parent.xml", services.ResourceAccessor);
+
+        Assert.Empty(loaded.ModifySqlRules);
+        Assert.Equal(2, loaded.ChangeSets.Count);
+        var pRule = Assert.Single(loaded.ChangeSets[0].ModifySqlRules);
+        Assert.Equal(" /* parent */", pRule.Value);
+        var cRule = Assert.Single(loaded.ChangeSets[1].ModifySqlRules);
+        Assert.Equal(" /* child */", cRule.Value);
+    }
 }

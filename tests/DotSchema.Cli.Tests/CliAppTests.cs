@@ -253,8 +253,15 @@ public sealed class CliAppTests
         Assert.Equal(0, await app.RunAsync(["checks", "show"]));
         Assert.Equal(nameof(IDotSchemaService.ChecksShowAsync), service.LastMethod);
 
-        Assert.Equal(0, await app.RunAsync(["checks", "run", "--checks-scope=changelog"]));
-        Assert.Equal("changelog", Assert.IsType<ChecksRunRequest>(service.LastRequest).ChecksScope);
+        Assert.Equal(0, await app.RunAsync(["checks", "run", "--checks-scope=changelog", "--checks-settings-file=checks.yaml"]));
+        var checksReq = Assert.IsType<ChecksRunRequest>(service.LastRequest);
+        Assert.Equal("changelog", checksReq.ChecksScope);
+        Assert.Equal("checks.yaml", checksReq.Config.ChangeLogProperties["checks-settings-file"]);
+
+        Assert.Equal(0, await app.RunAsync(["checks-run", "--checksSettingsFile=custom.properties", "-Denv=ci"]));
+        var checksRunReq = Assert.IsType<ChecksRunRequest>(service.LastRequest);
+        Assert.Equal("custom.properties", checksRunReq.Config.ChangeLogProperties["checks-settings-file"]);
+        Assert.Equal("ci", checksRunReq.Config.ChangeLogProperties["env"]);
 
         Assert.Equal(0, await app.RunAsync(["flow", "validate", "--flow-file=ci.yaml"]));
         Assert.Equal(nameof(IDotSchemaService.FlowValidateAsync), service.LastMethod);

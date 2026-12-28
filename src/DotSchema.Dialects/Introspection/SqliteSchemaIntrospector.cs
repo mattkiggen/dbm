@@ -33,7 +33,7 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
                 {
                     Name = name,
                     SchemaName = "main",
-                    Definition = ddl
+                    Definition = StripCreateViewHeader(ddl)
                 });
             }
             else if (string.Equals(type, "table", StringComparison.OrdinalIgnoreCase))
@@ -82,7 +82,7 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
             var colName = colInfo.GetString(i, "name") ?? string.Empty;
             var colType = colInfo.GetString(i, "type") ?? string.Empty;
             var notNull = colInfo.GetInt32(i, "notnull") != 0;
-            var dflt = colInfo.GetString(i, "dflt_value");
+            var dflt = NormalizeDefaultValue(colInfo.GetString(i, "dflt_value"));
             var pkOrder = colInfo.GetInt32(i, "pk");
             var cid = colInfo.GetInt32(i, "cid");
 
@@ -384,6 +384,63 @@ public sealed class SqliteSchemaIntrospector : ISchemaIntrospector
 
     public Task<bool> SequenceExistsAsync(IDatabaseConnection connection, string? schemaName, string sequenceName, CancellationToken ct = default) =>
         Task.FromResult(false);
+
+    internal static string? NormalizeDefaultValue(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var trimmed = raw.Trim();
+        if (trimmed.Equals("NULL", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (trimmed.Length >= 2 && trimmed[0] == '\'' && trimmed[^1] == '\'')
+        {
+            // Verify it is a single SQL string literal (opening quote closes at the final char).
+            var i = 1;
+            while (i < trimmed.Length - 1)
+            {
+                if (trimmed[i] == '\'')
+                {
+                    if (i + 1 < trimmed.Length - 1 && trimmed[i + 1] == '\'')
+                    {
+                        i += 2;
+                        continue;
+                    }
+
+                    // Closed early (e.g. 'a' || 'b'); keep original expression.
+                    return trimmed;
+                }
+
+                i++;
+            }
+
+            return trimmed[1..^1].Replace("''", "'", StringComparison.Ordinal);
+        }
+
+        return trimmed;
+    }
+
+    internal static string? StripCreateViewHeader(string? ddl)
+    {
+        if (string.IsNullOrWhiteSpace(ddl))
+        {
+            return ddl;
+        }
+
+        var m = Regex.Match(
+            ddl,
+            @"^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:""(?:""""|[^""])*""|`(?:``|[^`])*`|\[[^\]]+\]|[A-Za-z0-9_]+)\s*\.\s*)?(?:""(?:""""|[^""])*""|`(?:``|[^`])*`|\[[^\]]+\]|[A-Za-z0-9_]+)(?:\s*\([^)]*\))?\s+AS\s+",
+            RegexOptions.IgnoreCase | RegexOptions.Singleline,
+            TimeSpan.FromSeconds(1));
+
+        var body = m.Success ? ddl[m.Length..] : ddl;
+        return body.Trim().TrimEnd(';').Trim();
+    }
 
     private static string QuoteSqlite(string name) =>
         $"\"{name.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";

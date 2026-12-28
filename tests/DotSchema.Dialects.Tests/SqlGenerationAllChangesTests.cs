@@ -181,6 +181,10 @@ public sealed class SqlGenerationAllChangesTests
         Assert.Equal("DROP TABLE t CASCADE CONSTRAINTS", oracle.GenerateSql(new DropTableChange { TableName = "t", CascadeConstraints = true }, ctx)[0].Sql);
         Assert.Equal("ALTER TABLE t MODIFY c VARCHAR2(50)", oracle.GenerateSql(new ModifyDataTypeChange { TableName = "t", ColumnName = "c", NewDataType = "VARCHAR(50)" }, ctx)[0].Sql);
         Assert.Equal("RENAME v1 TO v2", oracle.GenerateSql(new RenameViewChange { OldViewName = "v1", NewViewName = "v2" }, ctx)[0].Sql);
+
+        var sqlite = _dialects.GetByName("sqlite");
+        var uqSql = sqlite.GenerateSql(new AddUniqueConstraintChange { TableName = "customers", ColumnNames = "email", ConstraintName = "sqlite_autoindex_customers_1" }, ctx)[0].Sql;
+        Assert.Equal("CREATE UNIQUE INDEX UQ_customers_email ON customers(email)", uqSql);
     }
 
     [Fact]
