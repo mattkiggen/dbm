@@ -86,6 +86,43 @@ public sealed record ChangeSet
     public IReadOnlyList<RollbackDefinition> Rollbacks { get; init; } = [];
     public IReadOnlyList<ModifySqlRule> ModifySqlRules { get; init; } = [];
 
+#pragma warning disable CS0649 // Reserved internal checksum cache slot for CanonicalChecksumCalculator
+    internal string? CachedChecksum;
+#pragma warning restore CS0649
+
+    public ChangeSet()
+    {
+    }
+
+    [System.Diagnostics.CodeAnalysis.SetsRequiredMembers]
+    private ChangeSet(ChangeSet original)
+    {
+        Id = original.Id;
+        Author = original.Author;
+        FilePath = original.FilePath;
+        PhysicalFilePath = original.PhysicalFilePath;
+        LogicalFilePath = original.LogicalFilePath;
+        Context = original.Context;
+        Labels = original.Labels;
+        Dbms = original.Dbms;
+        Comment = original.Comment;
+        RunAlways = original.RunAlways;
+        RunOnChange = original.RunOnChange;
+        FailOnError = original.FailOnError;
+        RunInTransaction = original.RunInTransaction;
+        Ignore = original.Ignore;
+        OnValidationFail = original.OnValidationFail;
+        RunOrder = original.RunOrder;
+        ObjectQuotingStrategy = original.ObjectQuotingStrategy;
+        Created = original.Created;
+        RunWith = original.RunWith;
+        ValidCheckSums = original.ValidCheckSums;
+        Preconditions = original.Preconditions;
+        Changes = original.Changes;
+        Rollbacks = original.Rollbacks;
+        ModifySqlRules = original.ModifySqlRules;
+    }
+
     public string EffectiveFilePath => string.IsNullOrWhiteSpace(LogicalFilePath) ? FilePath : LogicalFilePath;
     public string Key => $"{EffectiveFilePath}::{Id}::{Author}";
 }

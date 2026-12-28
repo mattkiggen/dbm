@@ -39,6 +39,19 @@ public interface IDatabaseDialect
     IReadOnlyList<SqlStatement> GenerateCreateChangeLogLockTableSql(string lockTableName, string? schemaName);
     string GetCurrentTimestampExpression();
     string GetCurrentUserQuery();
+
+    bool SupportsSavepoints => false;
+    string GenerateSavepointSql(string savepointName) => $"SAVEPOINT {savepointName}";
+    string GenerateReleaseSavepointSql(string savepointName) => $"RELEASE SAVEPOINT {savepointName}";
+    string GenerateRollbackToSavepointSql(string savepointName) => $"ROLLBACK TO SAVEPOINT {savepointName}";
+    int MaxBatchInsertRows => 1;
+    bool SupportsNativeUpsert => false;
+    string? GenerateUpsertSql(
+        string qualifiedTable,
+        IReadOnlyList<string> allQuotedColumns,
+        IReadOnlyList<string> pkQuotedColumns,
+        IReadOnlyList<string> updateQuotedColumns,
+        IReadOnlyList<string> valuePlaceholders) => null;
 }
 
 public interface IDatabaseDialectRegistry
@@ -170,6 +183,41 @@ public interface IDatabaseConnection : IAsyncDisposable, IDisposable
     Task<int> ExecuteNonQueryAsync(string sql, IReadOnlyList<SqlParameterValue>? parameters = null, IDatabaseTransaction? transaction = null, CancellationToken ct = default);
     Task<object?> ExecuteScalarAsync(string sql, IReadOnlyList<SqlParameterValue>? parameters = null, IDatabaseTransaction? transaction = null, CancellationToken ct = default);
     Task<QueryResult> ExecuteQueryAsync(string sql, IReadOnlyList<SqlParameterValue>? parameters = null, IDatabaseTransaction? transaction = null, CancellationToken ct = default);
+
+    async Task<int> ExecuteBatchNonQueryAsync(
+        IReadOnlyList<SqlStatement> statements,
+        IDatabaseTransaction? transaction = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(statements);
+        var totalAffected = 0;
+        for (var i = 0; i < statements.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var stmt = statements[i];
+            totalAffected += await ExecuteNonQueryAsync(stmt.Sql, stmt.Parameters, transaction, ct).ConfigureAwait(false);
+        }
+
+        return totalAffected;
+    }
+
+    async Task<int> ExecuteParameterizedBatchAsync(
+        string sql,
+        IReadOnlyList<IReadOnlyList<SqlParameterValue>> parameterSets,
+        IDatabaseTransaction? transaction = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(sql);
+        ArgumentNullException.ThrowIfNull(parameterSets);
+        var totalAffected = 0;
+        for (var i = 0; i < parameterSets.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            totalAffected += await ExecuteNonQueryAsync(sql, parameterSets[i], transaction, ct).ConfigureAwait(false);
+        }
+
+        return totalAffected;
+    }
 }
 
 public interface IDatabaseDriver

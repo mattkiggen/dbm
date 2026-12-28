@@ -24,6 +24,7 @@ public sealed record PreconditionEvaluationContext
     public required IDatabaseDialect Dialect { get; init; }
     public required ISchemaIntrospector Introspector { get; init; }
     public required IReadOnlyList<RanChangeSet> RanChangeSets { get; init; }
+    public IReadOnlyDictionary<string, RanChangeSet>? RanChangeSetsByKey { get; init; }
     public required DotSchemaConfiguration Config { get; init; }
     public PropertySubstitutor? Properties { get; init; }
     public CustomExtensionRegistry? CustomExtensions { get; init; }
