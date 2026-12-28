@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DotSchema.Engine</RootNamespace>
+    <AssemblyName>DotSchema.Engine</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DotSchema.Core\DotSchema.Core.csproj" />
+  </ItemGroup>
+</Project>

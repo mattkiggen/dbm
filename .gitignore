@@ -1,0 +1,14 @@
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.db
+*.sqlite
+*.sqlite3
+artifacts/
+TestResults/
+.DS_Store
+.local/
+.nuget/
+Library/

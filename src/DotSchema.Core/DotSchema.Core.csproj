@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>DotSchema.Core</RootNamespace>
+    <AssemblyName>DotSchema.Core</AssemblyName>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>DotSchema.Cli</RootNamespace>
+    <AssemblyName>dotschema</AssemblyName>
+    <PublishAot>true</PublishAot>
+    <TrimMode>full</TrimMode>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DotSchema.Core\DotSchema.Core.csproj" />
+    <ProjectReference Include="..\DotSchema.Parsers\DotSchema.Parsers.csproj" />
+    <ProjectReference Include="..\DotSchema.Dialects\DotSchema.Dialects.csproj" />
+    <ProjectReference Include="..\DotSchema.Engine\DotSchema.Engine.csproj" />
+  </ItemGroup>
+</Project>
