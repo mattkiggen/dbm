@@ -4,7 +4,6 @@ namespace DotSchema.Engine;
 
 /// <summary>
 /// Composition entry point for the DotSchema migration engine service.
-/// Replaced by the Wave 2 Engine implementation.
 /// </summary>
 public static class DotSchemaEngineFactory
 {
@@ -13,6 +12,8 @@ public static class DotSchemaEngineFactory
         DialectServices dialects,
         CustomExtensionRegistry? customExtensions = null)
     {
-        throw new NotImplementedException("DotSchema.Engine is pending Wave 2 implementation.");
+        ArgumentNullException.ThrowIfNull(parsers);
+        ArgumentNullException.ThrowIfNull(dialects);
+        return new DotSchemaService(parsers, dialects, customExtensions);
     }
 }
