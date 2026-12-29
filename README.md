@@ -65,6 +65,20 @@ dotnet test DotSchema.sln -c Release
 dotnet publish src/DotSchema.Cli/DotSchema.Cli.csproj -c Release -r osx-arm64 -o artifacts/aot
 ```
 
+If you have [`just`](https://github.com/casey/just) installed, use the included [justfile](justfile):
+
+```bash
+just                  # list all recipes
+just install          # publish Native AOT binary + native libs to ~/.local/share/dotschema and symlink in ~/.local/bin
+just uninstall        # remove the symlink and installed files
+just reinstall        # uninstall and install fresh
+just status           # check install location, size, PATH, and version
+just test             # run all unit & integration tests
+just bench            # run the benchmark suite
+```
+
+Override the install prefix with `PREFIX=/custom/path just install` (or `PREFIX=/custom/path just uninstall`), and override the target RID with `just rid=linux-x64 publish`.
+
 ## Performance Benchmarks
 
 Measured on Apple Silicon (`macOS Arm64`, 10-core, `.NET 11.0.0`, Release) using `benchmarks/DotSchema.Benchmarks` (`benchmarks/baseline.json` vs `benchmarks/after.json`):
