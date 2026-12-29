@@ -55,11 +55,11 @@ Requires **.NET 11 SDK** (`net11.0`).
 
 ```bash
 # Restore and build (Release, strict AOT/trim analyzers + TreatWarningsAsErrors)
-dotnet restore DotSchema.sln
-dotnet build DotSchema.sln -c Release
+dotnet restore DotSchema.slnx
+dotnet build DotSchema.slnx -c Release
 
 # Run all unit & integration tests
-dotnet test DotSchema.sln -c Release
+dotnet test DotSchema.slnx -c Release
 
 # Publish standalone Native AOT binary (macOS arm64 example; use linux-x64 / win-x64 as needed)
 dotnet publish src/DotSchema.Cli/DotSchema.Cli.csproj -c Release -r osx-arm64 -o artifacts/aot

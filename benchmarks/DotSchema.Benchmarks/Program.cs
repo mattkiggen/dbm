@@ -848,7 +848,7 @@ public static class Program
         var dir = new DirectoryInfo(Directory.GetCurrentDirectory());
         while (dir is not null)
         {
-            if (File.Exists(Path.Combine(dir.FullName, "DotSchema.sln")))
+            if (File.Exists(Path.Combine(dir.FullName, "DotSchema.slnx")))
             {
                 return dir.FullName;
             }
@@ -859,7 +859,7 @@ public static class Program
         dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null)
         {
-            if (File.Exists(Path.Combine(dir.FullName, "DotSchema.sln")))
+            if (File.Exists(Path.Combine(dir.FullName, "DotSchema.slnx")))
             {
                 return dir.FullName;
             }

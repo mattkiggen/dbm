@@ -32,20 +32,20 @@ default:
 
 # Restore NuGet packages for the solution
 restore:
-    dotnet restore DotSchema.sln
+    dotnet restore DotSchema.slnx
 
 # Build the entire solution
 build:
-    dotnet build DotSchema.sln -c {{config}}
+    dotnet build DotSchema.slnx -c {{config}}
 
 # Run all unit and integration tests (optionally pass a vstest filter)
 test filter="":
     #!/usr/bin/env sh
     set -eu
     if [ -n "{{filter}}" ]; then
-        dotnet test DotSchema.sln -c {{config}} --filter "{{filter}}"
+        dotnet test DotSchema.slnx -c {{config}} --filter "{{filter}}"
     else
-        dotnet test DotSchema.sln -c {{config}}
+        dotnet test DotSchema.slnx -c {{config}}
     fi
 
 # Publish the standalone Native AOT binary to artifacts/aot
@@ -152,5 +152,34 @@ check: build test publish
 
 # Clean build outputs and published artifacts
 clean:
-    dotnet clean DotSchema.sln -c {{config}}
+    dotnet clean DotSchema.slnx -c {{config}}
     rm -rf artifacts
+
+# Start the local PostgreSQL 17 test database via Docker Compose
+db-up:
+    docker compose up -d --wait
+    @echo "PostgreSQL ready:"
+    @echo "  URL:  jdbc:postgresql://localhost:${DOTSCHEMA_PG_PORT:-5432}/dotschema"
+    @echo "  User: dotschema / Pass: dotschema"
+    @echo "  Bench DBs: dotschema_bench, liquibase_bench"
+
+# Stop the local PostgreSQL test database
+db-down:
+    docker compose down
+
+# Reset the local PostgreSQL test database volume and restart fresh
+db-reset:
+    docker compose down -v
+    docker compose up -d --wait
+
+# Open a psql shell against the local PostgreSQL test database
+db-psql db="dotschema":
+    docker compose exec postgres psql -U dotschema -d {{db}}
+
+# Benchmark DotSchema AOT head-to-head against local Liquibase on PostgreSQL
+compare-postgres:
+    ./benchmarks/compare-liquibase.sh --target=postgres
+
+# Benchmark DotSchema AOT head-to-head against local Liquibase on SQLite
+compare-sqlite:
+    ./benchmarks/compare-liquibase.sh --target=sqlite
