@@ -56,6 +56,28 @@ public sealed class SqlUtilitiesTests
     }
 
     [Fact]
+    public void SqlSplitter_HandlesPostgresEscapeStrings()
+    {
+        var sql = """
+            INSERT INTO notes (body) VALUES (E'don\'t; split');
+            INSERT INTO notes (body) VALUES (e'escaped \\');
+            INSERT INTO notes (body) VALUES (E'two \\\' escaped; chars');
+            SELECT 'not_escape' || E'still; ok';
+            """;
+
+        var statements = SqlSplitter.Split(sql);
+        Assert.Equal(4, statements.Count);
+        Assert.Contains("E'don\\'t; split'", statements[0]);
+        Assert.Contains("e'escaped \\\\'", statements[1]);
+        Assert.Contains("E'two \\\\\\' escaped; chars'", statements[2]);
+        Assert.Contains("E'still; ok'", statements[3]);
+
+        // Identifier ending in 'E'/'e' right before a normal string literal should NOT enable backslash escaping.
+        var nonEscape = SqlSplitter.Split("SELECT NAME'a\\' ; SELECT 2;");
+        Assert.Equal(2, nonEscape.Count);
+    }
+
+    [Fact]
     public void SqlSplitter_HandlesSqlServerGoAndOracleSlash()
     {
         var tsql = """

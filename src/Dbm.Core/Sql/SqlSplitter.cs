@@ -501,10 +501,47 @@ public static class SqlSplitter
         return sb.ToString();
     }
 
+    private static readonly SearchValues<char> SingleQuoteEscapeSpecial = SearchValues.Create("'\\");
+
     private static int SkipQuoted(ReadOnlySpan<char> span, int start, char quoteChar)
     {
         var i = start + 1;
         var len = span.Length;
+        var isPostgresEscapeString =
+            quoteChar == '\'' &&
+            start > 0 &&
+            (span[start - 1] is 'E' or 'e') &&
+            (start == 1 || !IsIdentifierChar(span[start - 2]));
+
+        if (isPostgresEscapeString)
+        {
+            while (i < len)
+            {
+                var nextRel = span[i..].IndexOfAny(SingleQuoteEscapeSpecial);
+                if (nextRel < 0)
+                {
+                    return len;
+                }
+
+                i += nextRel;
+                if (span[i] == '\\')
+                {
+                    i += i + 1 < len ? 2 : 1;
+                    continue;
+                }
+
+                if (i + 1 < len && span[i + 1] == '\'')
+                {
+                    i += 2;
+                    continue;
+                }
+
+                return i + 1;
+            }
+
+            return len;
+        }
+
         while (i < len)
         {
             var nextRel = span[i..].IndexOf(quoteChar);
@@ -525,6 +562,9 @@ public static class SqlSplitter
 
         return len;
     }
+
+    private static bool IsIdentifierChar(char c) =>
+        char.IsAsciiLetterOrDigit(c) || c is '_' or '$';
 
     private static int SkipBlockComment(ReadOnlySpan<char> span, int start)
     {

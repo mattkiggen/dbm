@@ -191,7 +191,10 @@ public abstract class AdoNetDatabaseConnectionBase : IDatabaseConnection
             }
             catch (DbException ex)
             {
-                throw new DatabaseExecutionException($"Failed executing batch SQL on '{DialectName}': {ex.Message}", failedSql: statements[0].Sql, innerException: ex);
+                throw new DatabaseExecutionException(
+                    $"Failed executing batch SQL on '{DialectName}': {ex.Message}",
+                    failedSql: BuildBatchFailurePreview(statements),
+                    innerException: ex);
             }
         }
 
@@ -294,6 +297,44 @@ public abstract class AdoNetDatabaseConnectionBase : IDatabaseConnection
 
     protected static DbTransaction? UnwrapTransaction(IDatabaseTransaction? transaction) =>
         transaction is AdoNetTransaction adoTx ? adoTx.InnerTransaction : null;
+
+    private static string BuildBatchFailurePreview(IReadOnlyList<SqlStatement> statements)
+    {
+        const int maxLength = 500;
+        var sb = new System.Text.StringBuilder();
+        for (var i = 0; i < statements.Count; i++)
+        {
+            var sql = statements[i].Sql;
+            if (sql.StartsWith("SAVEPOINT ", StringComparison.OrdinalIgnoreCase) ||
+                sql.StartsWith("RELEASE SAVEPOINT ", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (sb.Length > 0)
+            {
+                sb.Append('\n');
+            }
+
+            var remaining = maxLength - sb.Length;
+            if (remaining <= 0)
+            {
+                break;
+            }
+
+            if (sql.Length <= remaining)
+            {
+                sb.Append(sql);
+            }
+            else
+            {
+                sb.Append(sql, 0, remaining).Append("...");
+                break;
+            }
+        }
+
+        return sb.Length > 0 ? sb.ToString() : statements[0].Sql;
+    }
 
     private DbCommand CreateCommand(
         DbConnection conn,

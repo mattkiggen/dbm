@@ -249,6 +249,21 @@ public sealed class OfflineDriverAndLiveSqliteTests
     }
 
     [Fact]
+    public void PostgresMayContainMultipleCommands_ClassifiesStatementsAccurately()
+    {
+        Assert.False(PostgresDatabaseConnection.MayContainMultipleCommands(""));
+        Assert.False(PostgresDatabaseConnection.MayContainMultipleCommands("CREATE TABLE t (id INT)"));
+        Assert.False(PostgresDatabaseConnection.MayContainMultipleCommands("CREATE TABLE t (id INT);"));
+        Assert.False(PostgresDatabaseConnection.MayContainMultipleCommands("CREATE TABLE t (id INT);  \n\t "));
+        Assert.True(PostgresDatabaseConnection.MayContainMultipleCommands("CREATE TABLE a (id INT); CREATE TABLE b (id INT);"));
+        Assert.True(PostgresDatabaseConnection.MayContainMultipleCommands("CREATE FUNCTION f() RETURNS INT AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;"));
+        Assert.True(PostgresDatabaseConnection.MayContainMultipleCommands("SELECT 'a;b'"));
+        Assert.False(PostgresDatabaseConnection.MayContainMultipleCommands("CREATE FUNCTION const_one() RETURNS INT LANGUAGE SQL BEGIN ATOMIC SELECT 1; END;"));
+        Assert.False(PostgresDatabaseConnection.MayContainMultipleCommands("-- leading comment\nCREATE OR REPLACE FUNCTION const_one() RETURNS INT LANGUAGE SQL BEGIN ATOMIC SELECT 1; END"));
+        Assert.True(PostgresDatabaseConnection.MayContainMultipleCommands("DROP FUNCTION IF EXISTS f(); CREATE FUNCTION f() RETURNS INT LANGUAGE SQL BEGIN ATOMIC SELECT 1; END;"));
+    }
+
+    [Fact]
     public async Task LiveSqlite_ParameterizedBatchAndFileWalMode()
     {
         var tempDb = Path.Combine(Path.GetTempPath(), $"dbm_wal_{Guid.NewGuid():N}.db");
