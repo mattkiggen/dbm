@@ -3,6 +3,7 @@ set -euo pipefail
 
 TARGET="postgres"
 DBM_BIN=""
+LB_BIN=""
 PG_PORT="${DBM_PG_PORT:-5432}"
 PG_HOST="${DBM_PG_HOST:-localhost}"
 PG_USER="${DBM_PG_USER:-dbm}"
@@ -13,9 +14,10 @@ for arg in "$@"; do
     --target=*) TARGET="${arg#--target=}" ;;
     --target) shift_next="target" ;;
     --dbm=*) DBM_BIN="${arg#--dbm=}" ;;
+    --liquibase=*) LB_BIN="${arg#--liquibase=}" ;;
     --port=*) PG_PORT="${arg#--port=}" ;;
     -h|--help)
-      echo "Usage: $0 [--target=postgres|sqlite] [--dbm=/path/to/dbm] [--port=5432]"
+      echo "Usage: $0 [--target=postgres|sqlite] [--dbm=/path/to/dbm] [--liquibase=/path/to/liquibase] [--port=5432]"
       exit 0
       ;;
     *)
@@ -39,9 +41,21 @@ if [[ -z "$DBM_BIN" ]]; then
   fi
 fi
 
-if ! command -v liquibase >/dev/null 2>&1; then
-  echo "Error: liquibase not found on PATH." >&2
+if [[ -z "$LB_BIN" ]]; then
+  if command -v liquibase >/dev/null 2>&1; then
+    LB_BIN="$(command -v liquibase)"
+  else
+    echo "Error: liquibase not found on PATH. Pass --liquibase=<path>." >&2
+    exit 1
+  fi
+elif [[ ! -x "$LB_BIN" ]]; then
+  echo "Error: liquibase binary '$LB_BIN' is not executable." >&2
   exit 1
+fi
+
+LB_VERSION_LABEL="$("$LB_BIN" --version 2>/dev/null | sed -n 's/^Liquibase Version: //p' | head -n 1)"
+if [[ -z "$LB_VERSION_LABEL" ]]; then
+  LB_VERSION_LABEL="unknown"
 fi
 
 TMPDIR_WORK="$(mktemp -d)"
@@ -259,11 +273,11 @@ fi
 echo "Running head-to-head benchmark: Liquibase vs Dbm AOT"
 echo "Target:    $LABEL"
 echo "Dbm: $DBM_BIN"
-echo "Liquibase: $(command -v liquibase)"
+echo "Liquibase: $LB_BIN ($LB_VERSION_LABEL)"
 echo ""
 
 # 1. --version (median of 3 warm runs)
-LB_VER=$(avg_time_ms 3 liquibase --version)
+LB_VER=$(avg_time_ms 3 "$LB_BIN" --version)
 DS_VER=$(avg_time_ms 3 "$DBM_BIN" --version)
 
 # 2. update (10 changesets)
@@ -274,7 +288,7 @@ if [[ "$TARGET" == "postgres" ]]; then
 else
   LB_U10_URL="jdbc:sqlite:${LB_DB10}"; DS_U10_URL="jdbc:sqlite:${DS_DB10}"
 fi
-LB_U10=$(time_ms liquibase --url="$LB_U10_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-10.xml" update)
+LB_U10=$(time_ms "$LB_BIN" --url="$LB_U10_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-10.xml" update)
 DS_U10=$(time_ms "$DBM_BIN" --url="$DS_U10_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-10.xml" update)
 
 # 3. update (200 changesets)
@@ -285,7 +299,7 @@ if [[ "$TARGET" == "postgres" ]]; then
 else
   LB_U200_URL="jdbc:sqlite:${LB_DB200}"; DS_U200_URL="jdbc:sqlite:${DS_DB200}"
 fi
-LB_U200=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update)
+LB_U200=$(time_ms "$LB_BIN" --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update)
 DS_U200=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update)
 
 # Verify identical DATABASECHANGELOG row counts after 200 changesets
@@ -298,15 +312,15 @@ else
 fi
 
 # 4. status (after 200 changesets)
-LB_STATUS=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" status)
+LB_STATUS=$(time_ms "$LB_BIN" --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" status)
 DS_STATUS=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" status)
 
 # 5. history (after 200 changesets)
-LB_HIST=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} history)
+LB_HIST=$(time_ms "$LB_BIN" --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} history)
 DS_HIST=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} history)
 
 # 6. rollback-count (50 changesets)
-LB_RB=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" rollback-count --count=50)
+LB_RB=$(time_ms "$LB_BIN" --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" rollback-count --count=50)
 DS_RB=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" rollback-count --count=50)
 
 # 7. update-sql (200 changesets dry-run on fresh DB)
@@ -318,7 +332,7 @@ else
   DS_USQL_URL="jdbc:sqlite:${TMPDIR_WORK}/ds-sql.db"
   LB_U200_URL="$LB_USQL_URL"; DS_U200_URL="$DS_USQL_URL"
 fi
-LB_SQL=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update-sql 2>/dev/null || echo "N/A")
+LB_SQL=$(time_ms "$LB_BIN" --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update-sql 2>/dev/null || echo "N/A")
 DS_SQL=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update-sql)
 
 # 8. loadData (10,000 CSV rows)
@@ -329,7 +343,7 @@ if [[ "$TARGET" == "postgres" ]]; then
 else
   LB_LD_URL="jdbc:sqlite:${LB_DBLD}"; DS_LD_URL="jdbc:sqlite:${DS_DBLD}"
 fi
-LB_LD=$(time_ms liquibase --url="$LB_LD_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-loaddata.xml" update)
+LB_LD=$(time_ms "$LB_BIN" --url="$LB_LD_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-loaddata.xml" update)
 DS_LD=$(time_ms "$DBM_BIN" --url="$DS_LD_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-loaddata.xml" update)
 
 if [[ "$TARGET" == "postgres" ]]; then
@@ -340,7 +354,7 @@ else
   DS_LDR="$(query_scalar_sqlite "$DS_DBLD" 'SELECT COUNT(*) FROM load_bench;')"
 fi
 
-echo "| Workload | Liquibase 4.33.0 (ms) | Dbm AOT (ms) | Speedup |"
+echo "| Workload | Liquibase $LB_VERSION_LABEL (ms) | Dbm AOT (ms) | Speedup |"
 echo "|---|---:|---:|---:|"
 printf "| \`--version\` (warm median) | %s | %s | **%s** |\n" "$LB_VER" "$DS_VER" "$(speedup_str "$LB_VER" "$DS_VER")"
 printf "| \`update\` (10 changesets) | %s | %s | **%s** |\n" "$LB_U10" "$DS_U10" "$(speedup_str "$LB_U10" "$DS_U10")"
