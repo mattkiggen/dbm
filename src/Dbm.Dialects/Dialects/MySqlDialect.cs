@@ -71,6 +71,9 @@ public class MySqlDialect : BaseSqlDialect
     public override string GetCurrentTimestampExpression() => "NOW()";
     public override string GetCurrentUserQuery() => "SELECT CURRENT_USER()";
 
+    public override string? GenerateSetDefaultSchemaSql(string schemaName) =>
+        string.IsNullOrWhiteSpace(schemaName) ? null : $"USE {QuoteIdentifier(schemaName)}";
+
     protected override string? MapParsedDataType(string baseType, string? args, bool withTimeZone, bool isUnsigned)
     {
         var unsigned = isUnsigned ? " UNSIGNED" : string.Empty;

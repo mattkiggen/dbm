@@ -35,6 +35,17 @@ public sealed record CreateProcedureChange : ChangeBase
         writer.Field("schemaName", SchemaName);
         writer.EndObject();
     }
+
+    internal void WriteCanonicalV9Object(CanonicalWriter writer)
+    {
+        writer.BeginObject(ChangeName);
+        writer.Field("catalogName", CatalogName);
+        writer.Field("comments", Comments);
+        writer.Field("procedureName", ProcedureName);
+        writer.Field("replaceIfExists", ReplaceIfExists);
+        writer.Field("schemaName", SchemaName);
+        writer.EndObject();
+    }
 }
 
 public sealed record DropProcedureChange : ChangeBase

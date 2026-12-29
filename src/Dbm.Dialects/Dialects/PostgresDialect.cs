@@ -26,6 +26,11 @@ public class PostgresDialect : BaseSqlDialect
         IReadOnlyList<string> valuePlaceholders) =>
         BuildOnConflictUpsertSql(qualifiedTable, allQuotedColumns, pkQuotedColumns, updateQuotedColumns, valuePlaceholders);
 
+    public override string? GenerateSetDefaultSchemaSql(string schemaName) =>
+        string.IsNullOrWhiteSpace(schemaName)
+            ? null
+            : $"SET search_path TO {QuoteIdentifier(schemaName)}, public";
+
     protected override bool SupportsCreateTableIfNotExists => true;
     protected override bool SupportsDropTableIfExists => false;
     protected override bool SupportsDropViewIfExists => true;

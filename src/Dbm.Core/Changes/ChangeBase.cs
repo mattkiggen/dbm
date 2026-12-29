@@ -111,13 +111,7 @@ public sealed record ColumnConfig
         writer.Field("autoIncrement", AutoIncrement);
         writer.Field("beforeColumn", BeforeColumn);
         writer.Field("computed", Computed);
-        if (Constraints is not null)
-        {
-            writer.WriteRaw("constraints=");
-            Constraints.WriteCanonical(writer);
-            writer.WriteRaw(";");
-        }
-
+        Constraints?.WriteCanonical(writer);
         writer.Field("defaultOnNull", DefaultOnNull);
         writer.Field("defaultValue", DefaultValue);
         writer.Field("defaultValueBoolean", DefaultValueBoolean);

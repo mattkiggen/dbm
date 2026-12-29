@@ -44,7 +44,7 @@ public sealed record UpdateChange : ChangeBase
         writer.Field("columns", Columns, static (w, c) => c.WriteCanonical(w));
         writer.Field("schemaName", SchemaName);
         writer.Field("tableName", TableName);
-        writer.FieldNormalizedSql("where", Where);
+        writer.Field("where", Where);
         writer.Field("whereParams", WhereParams, static (w, c) => c.WriteCanonical(w));
         writer.EndObject();
     }
@@ -67,7 +67,7 @@ public sealed record DeleteChange : ChangeBase
         writer.Field("catalogName", CatalogName);
         writer.Field("schemaName", SchemaName);
         writer.Field("tableName", TableName);
-        writer.FieldNormalizedSql("where", Where);
+        writer.Field("where", Where);
         writer.Field("whereParams", WhereParams, static (w, c) => c.WriteCanonical(w));
         writer.EndObject();
     }

@@ -20,7 +20,6 @@ public sealed record CreateIndexChange : ChangeBase
     public override void WriteCanonical(CanonicalWriter writer)
     {
         writer.BeginObject(ChangeName);
-        writer.Field("associatedWith", AssociatedWith);
         writer.Field("catalogName", CatalogName);
         writer.Field("clustered", Clustered);
         writer.Field("columns", Columns, static (w, c) => c.WriteCanonical(w));
@@ -84,6 +83,18 @@ public sealed record CreateViewChange : ChangeBase
         writer.Field("replaceIfExists", ReplaceIfExists);
         writer.Field("schemaName", SchemaName);
         writer.FieldNormalizedSql("selectQuery", SelectQuery);
+        writer.Field("viewName", ViewName);
+        writer.EndObject();
+    }
+
+    internal void WriteCanonicalV9Object(CanonicalWriter writer)
+    {
+        writer.BeginObject(ChangeName);
+        writer.Field("catalogName", CatalogName);
+        writer.Field("fullDefinition", FullDefinition);
+        writer.Field("remarks", Remarks);
+        writer.Field("replaceIfExists", ReplaceIfExists);
+        writer.Field("schemaName", SchemaName);
         writer.Field("viewName", ViewName);
         writer.EndObject();
     }

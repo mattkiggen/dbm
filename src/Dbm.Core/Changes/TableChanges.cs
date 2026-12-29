@@ -21,7 +21,6 @@ public sealed record CreateTableChange : ChangeBase
         writer.BeginObject(ChangeName);
         writer.Field("catalogName", CatalogName);
         writer.Field("columns", Columns, static (w, c) => c.WriteCanonical(w));
-        writer.Field("ifNotExists", IfNotExists);
         writer.Field("remarks", Remarks);
         writer.Field("schemaName", SchemaName);
         writer.Field("tableName", TableName);

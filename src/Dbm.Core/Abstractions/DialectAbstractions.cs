@@ -52,6 +52,8 @@ public interface IDatabaseDialect
         IReadOnlyList<string> pkQuotedColumns,
         IReadOnlyList<string> updateQuotedColumns,
         IReadOnlyList<string> valuePlaceholders) => null;
+
+    string? GenerateSetDefaultSchemaSql(string schemaName) => null;
 }
 
 public interface IDatabaseDialectRegistry

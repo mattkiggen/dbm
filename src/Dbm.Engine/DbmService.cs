@@ -849,6 +849,16 @@ public sealed class DbmService : IDbmService
         var introspector = _dialects.IntrospectorRegistry.GetByDialect(dialect.Name);
         var connection = driver.CreateConnection(effectiveUrl);
         await connection.OpenAsync(ct);
+        if (!string.IsNullOrWhiteSpace(config.DefaultSchemaName) &&
+            !effectiveUrl.TrimStart().StartsWith("offline:", StringComparison.OrdinalIgnoreCase))
+        {
+            var setSchemaSql = dialect.GenerateSetDefaultSchemaSql(config.DefaultSchemaName);
+            if (!string.IsNullOrWhiteSpace(setSchemaSql))
+            {
+                await connection.ExecuteNonQueryAsync(setSchemaSql, ct: ct);
+            }
+        }
+
         return (dialect, introspector, connection);
     }
 

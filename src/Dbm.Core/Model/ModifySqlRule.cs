@@ -15,15 +15,19 @@ public sealed record ModifySqlRule
 
     public void WriteCanonical(CanonicalWriter writer)
     {
-        writer.BeginObject("modifySql");
-        writer.Field("mode", Mode.ToString());
-        writer.Field("value", Value);
+        var visitorName = Mode switch
+        {
+            ModifySqlMode.Prepend => "prepend",
+            ModifySqlMode.Append => "append",
+            ModifySqlMode.Replace => "replace",
+            ModifySqlMode.RegExpReplace => "regExpReplace",
+            _ => "modifySql"
+        };
+        writer.BeginObject(visitorName);
+        writer.FieldAlways("applyToRollback", ApplyToRollback);
         writer.Field("replace", Replace);
+        writer.Field("value", Value);
         writer.Field("with", With);
-        writer.Field("dbms", Dbms);
-        writer.Field("context", Context);
-        writer.Field("labels", Labels);
-        writer.Field("applyToRollback", ApplyToRollback);
         writer.EndObject();
     }
 }

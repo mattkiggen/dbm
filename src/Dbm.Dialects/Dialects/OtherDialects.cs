@@ -20,6 +20,9 @@ public sealed class H2Dialect : BaseSqlDialect
     public override string GetCurrentTimestampExpression() => "CURRENT_TIMESTAMP";
     public override string GetCurrentUserQuery() => "SELECT USER()";
 
+    public override string? GenerateSetDefaultSchemaSql(string schemaName) =>
+        string.IsNullOrWhiteSpace(schemaName) ? null : $"SET SCHEMA {QuoteIdentifier(schemaName)}";
+
     protected override string? MapParsedDataType(string baseType, string? args, bool withTimeZone, bool isUnsigned) =>
         baseType switch
         {
@@ -43,6 +46,9 @@ public sealed class HsqlDbDialect : BaseSqlDialect
 
     public override string GetCurrentTimestampExpression() => "CURRENT_TIMESTAMP";
     public override string GetCurrentUserQuery() => "SELECT CURRENT_USER FROM INFORMATION_SCHEMA.SYSTEM_USERS";
+
+    public override string? GenerateSetDefaultSchemaSql(string schemaName) =>
+        string.IsNullOrWhiteSpace(schemaName) ? null : $"SET SCHEMA {QuoteIdentifier(schemaName)}";
 
     protected override string? MapParsedDataType(string baseType, string? args, bool withTimeZone, bool isUnsigned) =>
         baseType switch
@@ -69,6 +75,9 @@ public sealed class DerbyDialect : BaseSqlDialect
 
     public override string GetCurrentTimestampExpression() => "CURRENT_TIMESTAMP";
     public override string GetCurrentUserQuery() => "VALUES CURRENT_USER";
+
+    public override string? GenerateSetDefaultSchemaSql(string schemaName) =>
+        string.IsNullOrWhiteSpace(schemaName) ? null : $"SET SCHEMA {QuoteIdentifier(schemaName)}";
 
     protected override IReadOnlyList<SqlStatement> GenerateRenameTable(RenameTableChange change, SqlGenerationContext context)
     {
@@ -100,6 +109,9 @@ public sealed class Db2Dialect : BaseSqlDialect
 
     public override string GetCurrentTimestampExpression() => "CURRENT TIMESTAMP";
     public override string GetCurrentUserQuery() => "SELECT CURRENT USER FROM SYSIBM.SYSDUMMY1";
+
+    public override string? GenerateSetDefaultSchemaSql(string schemaName) =>
+        string.IsNullOrWhiteSpace(schemaName) ? null : $"SET SCHEMA {QuoteIdentifier(schemaName)}";
 
     public override string FormatBooleanLiteral(bool value) => value ? "1" : "0";
 
@@ -189,6 +201,9 @@ public sealed class SnowflakeDialect : BaseSqlDialect
 
     public override string GetCurrentTimestampExpression() => "CURRENT_TIMESTAMP()";
     public override string GetCurrentUserQuery() => "SELECT CURRENT_USER()";
+
+    public override string? GenerateSetDefaultSchemaSql(string schemaName) =>
+        string.IsNullOrWhiteSpace(schemaName) ? null : $"USE SCHEMA {QuoteIdentifier(schemaName)}";
 
     protected override string? MapParsedDataType(string baseType, string? args, bool withTimeZone, bool isUnsigned) =>
         baseType switch

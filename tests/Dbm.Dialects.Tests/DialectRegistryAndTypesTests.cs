@@ -60,6 +60,24 @@ public sealed class DialectRegistryAndTypesTests
     }
 
     [Theory]
+    [InlineData("postgresql", "my_schema", "SET search_path TO my_schema, public")]
+    [InlineData("cockroachdb", "my_schema", "SET search_path TO my_schema, public")]
+    [InlineData("mysql", "my_db", "USE my_db")]
+    [InlineData("mariadb", "my_db", "USE my_db")]
+    [InlineData("oracle", "MY_SCHEMA", "ALTER SESSION SET CURRENT_SCHEMA = MY_SCHEMA")]
+    [InlineData("h2", "APP", "SET SCHEMA APP")]
+    [InlineData("hsqldb", "APP", "SET SCHEMA APP")]
+    [InlineData("derby", "APP", "SET SCHEMA APP")]
+    [InlineData("db2", "APP", "SET SCHEMA APP")]
+    [InlineData("snowflake", "APP", "USE SCHEMA APP")]
+    [InlineData("sqlite", "main", null)]
+    public void GenerateSetDefaultSchemaSql_MatchesDialect(string dialectName, string schema, string? expected)
+    {
+        var dialect = _services.DialectRegistry.GetByName(dialectName);
+        Assert.Equal(expected, dialect.GenerateSetDefaultSchemaSql(schema));
+    }
+
+    [Theory]
     [InlineData("postgresql", "users", ObjectQuotingStrategy.Legacy, "users")]
     [InlineData("postgresql", "users", ObjectQuotingStrategy.QuoteAllObjects, "\"users\"")]
     [InlineData("postgresql", "order", ObjectQuotingStrategy.QuoteOnlyReservedWords, "\"order\"")]

@@ -168,8 +168,8 @@ public sealed class SerializationAndModelsTests
         {
             Assert.True(names.Add(change.ChangeName), $"Duplicate ChangeName: {change.ChangeName}");
             var canonical = change.CanonicalSerialize();
-            Assert.StartsWith(change.ChangeName + "{", canonical, StringComparison.Ordinal);
-            Assert.EndsWith("}", canonical, StringComparison.Ordinal);
+            Assert.StartsWith(change.ChangeName + ":[", canonical, StringComparison.Ordinal);
+            Assert.EndsWith("]", canonical, StringComparison.Ordinal);
         }
     }
 

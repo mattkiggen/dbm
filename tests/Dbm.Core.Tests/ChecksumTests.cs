@@ -153,8 +153,132 @@ public sealed class ChecksumTests
 
         const string sql = "  SELECT 'café'\r\n  FROM t\r  WHERE x = 1;  ";
         Assert.Equal(
-            CanonicalChecksumCalculator.HashCanonical(CanonicalWriter.NormalizeSql(sql)),
+            CanonicalChecksumCalculator.HashCanonical("SELECT'café'FROMtWHEREx=1;"),
             CanonicalChecksumCalculator.ComputeRawSqlChecksum(sql));
+    }
+
+    [Fact]
+    public void ComputeChecksum_MatchesLiquibaseV9GoldenHashesBitForBit()
+    {
+        // 1. createTable
+        var createTable = new CreateTableChange
+        {
+            TableName = "users",
+            Columns =
+            [
+                new ColumnConfig
+                {
+                    Name = "id",
+                    Type = "INT",
+                    Constraints = new ConstraintsConfig { PrimaryKey = true, Nullable = false }
+                },
+                new ColumnConfig
+                {
+                    Name = "email",
+                    Type = "VARCHAR(200)",
+                    Constraints = new ConstraintsConfig { Nullable = false, Unique = true }
+                }
+            ]
+        };
+        Assert.Equal("9:c48d035d44213c7096e7323316063100", CanonicalChecksumCalculator.ComputeChangeChecksum(createTable));
+        Assert.Equal("9:0e3cc451395be967d633b49e0756d723", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "1", Author = "interop", Changes = [createTable] }));
+
+        // 2. addColumn
+        var addColumn = new AddColumnChange
+        {
+            TableName = "users",
+            Columns = [new ColumnConfig { Name = "display_name", Type = "VARCHAR(100)" }]
+        };
+        Assert.Equal("9:84cd6de413b478e833dc4d948fa8e3b4", CanonicalChecksumCalculator.ComputeChangeChecksum(addColumn));
+        Assert.Equal("9:7c6b1052ec740de98f19c56918d57a03", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "2", Author = "interop", Changes = [addColumn] }));
+
+        // 3. sql
+        var sqlChange = new SqlChange { Sql = "INSERT INTO users (id, email, display_name) VALUES (1, 'a@example.com', 'Alice');" };
+        Assert.Equal("9:e5fb9428c7ee6964208bd14c0f2ea78b", CanonicalChecksumCalculator.ComputeChangeChecksum(sqlChange));
+        Assert.Equal("9:36f02ee9c3ec8941c10157e8085c574f", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "3", Author = "interop", Changes = [sqlChange] }));
+
+        // 4. createIndex
+        var createIndex = new CreateIndexChange
+        {
+            TableName = "users",
+            IndexName = "idx_users_email",
+            Unique = true,
+            Columns = [new ColumnConfig { Name = "email" }]
+        };
+        Assert.Equal("9:2a05d92570600097ecfca03ea8e6464b", CanonicalChecksumCalculator.ComputeChangeChecksum(createIndex));
+        Assert.Equal("9:76faee4e03bb7d41345f37ec0f789b0c", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "4", Author = "interop", Changes = [createIndex] }));
+
+        // 5. insert
+        var insert = new InsertChange
+        {
+            TableName = "users",
+            Columns =
+            [
+                new ColumnConfig { Name = "id", ValueNumeric = "1" },
+                new ColumnConfig { Name = "email", Value = "a@b.com" }
+            ]
+        };
+        Assert.Equal("9:c951611a88f13ead6f3263cdd8270d9f", CanonicalChecksumCalculator.ComputeChangeChecksum(insert));
+        Assert.Equal("9:d1bb98b45f2a5b5ca830eabf09e5d46a", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "5", Author = "interop", Changes = [insert] }));
+
+        // 6. update
+        var update = new UpdateChange
+        {
+            TableName = "users",
+            Where = "id = 1",
+            Columns = [new ColumnConfig { Name = "email", Value = "b@b.com" }]
+        };
+        Assert.Equal("9:6eb69b7da3d424367b56d0abd75e50b2", CanonicalChecksumCalculator.ComputeChangeChecksum(update));
+        Assert.Equal("9:328a1b1aba583ae441bb014be9c205d9", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "6", Author = "interop", Changes = [update] }));
+
+        // 7. delete
+        var delete = new DeleteChange { TableName = "users", Where = "id = 1" };
+        Assert.Equal("9:21c147d4b684f6c09dc35b86de0e27c5", CanonicalChecksumCalculator.ComputeChangeChecksum(delete));
+        Assert.Equal("9:b8927595cea3ebf38f8508b7d5d8211b", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "7", Author = "interop", Changes = [delete] }));
+
+        // 8. createView
+        var createView = new CreateViewChange
+        {
+            ViewName = "v_users",
+            ReplaceIfExists = true,
+            SelectQuery = "SELECT id, email FROM users"
+        };
+        Assert.Equal("9:b6acaf270be29a48a5a4c2f8bc306c1a", CanonicalChecksumCalculator.ComputeChangeChecksum(createView));
+        Assert.Equal("9:0bbc4196aaff17f2a678ed8e79d934e2", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "8", Author = "interop", Changes = [createView] }));
+
+        // 9. createSequence
+        var createSeq = new CreateSequenceChange { SequenceName = "seq_users", StartValue = 1, IncrementBy = 1 };
+        Assert.Equal("9:19d746a60173b2f26be07deb59a3639b", CanonicalChecksumCalculator.ComputeChangeChecksum(createSeq));
+        Assert.Equal("9:9f016d32310d8414b49d12747d1dc53d", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "9", Author = "interop", Changes = [createSeq] }));
+
+        // 10. tagDatabase
+        var tag = new TagDatabaseChange { Tag = "v1.0" };
+        Assert.Equal("9:ad2dc040c0dbde31f9d6909f1c260f59", CanonicalChecksumCalculator.ComputeChangeChecksum(tag));
+        Assert.Equal("9:38bb4793a6a4fbb48375b4027cd6f472", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "10", Author = "interop", Changes = [tag] }));
+
+        // 11. addForeignKeyConstraint
+        var fk = new AddForeignKeyConstraintChange
+        {
+            BaseTableName = "orders",
+            BaseColumnNames = "user_id",
+            ConstraintName = "fk_orders_user",
+            ReferencedTableName = "users",
+            ReferencedColumnNames = "id"
+        };
+        Assert.Equal("9:814efe89e0a38a0946c844cc317bb4bf", CanonicalChecksumCalculator.ComputeChangeChecksum(fk));
+        Assert.Equal("9:8ee2562e91028c27973b507f5004ae4e", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "11", Author = "interop", Changes = [fk] }));
+
+        // 12. dropTable
+        var dropTable = new DropTableChange { TableName = "temp_tbl" };
+        Assert.Equal("9:25a8b545dae998b9f7cbfcf5dac566ae", CanonicalChecksumCalculator.ComputeChangeChecksum(dropTable));
+        Assert.Equal("9:af287a89bf7b1715656f6bb7192837db", CanonicalChecksumCalculator.ComputeChangeSetChecksum(new ChangeSet { Id = "12", Author = "interop", Changes = [dropTable] }));
+
+        // 13 & 14. modifySql visitors
+        var prepend = new ModifySqlRule { Mode = ModifySqlMode.Prepend, Value = "/* hdr */ ", Dbms = "postgresql" };
+        Assert.Equal("9:eb3ce51e313af928792c25517f297174", CanonicalChecksumCalculator.ComputeModifySqlChecksum(prepend));
+
+        var replace = new ModifySqlRule { Mode = ModifySqlMode.Replace, Replace = "VARCHAR", With = "TEXT", Context = "dev" };
+        Assert.Equal("9:fd148c75afccc93a1c42c8b6afd72195", CanonicalChecksumCalculator.ComputeModifySqlChecksum(replace));
     }
 
     [Fact]

@@ -51,6 +51,8 @@ public abstract class BaseSqlDialect : IDatabaseDialect
         IReadOnlyList<string> updateQuotedColumns,
         IReadOnlyList<string> valuePlaceholders) => null;
 
+    public virtual string? GenerateSetDefaultSchemaSql(string schemaName) => null;
+
     protected static void AppendJoined(StringBuilder sb, IReadOnlyList<string> items)
     {
         for (var i = 0; i < items.Count; i++)

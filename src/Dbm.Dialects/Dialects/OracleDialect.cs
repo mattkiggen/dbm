@@ -30,6 +30,9 @@ public sealed class OracleDialect : BaseSqlDialect
     public override string GetCurrentTimestampExpression() => "SYSTIMESTAMP";
     public override string GetCurrentUserQuery() => "SELECT USER FROM DUAL";
 
+    public override string? GenerateSetDefaultSchemaSql(string schemaName) =>
+        string.IsNullOrWhiteSpace(schemaName) ? null : $"ALTER SESSION SET CURRENT_SCHEMA = {QuoteIdentifier(schemaName)}";
+
     protected override string? MapParsedDataType(string baseType, string? args, bool withTimeZone, bool isUnsigned) =>
         baseType switch
         {
