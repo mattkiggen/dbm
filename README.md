@@ -1,6 +1,6 @@
-# DotSchema
+# Dbm
 
-**DotSchema** is a high-performance, zero-reflection, **.NET 11 Native AOT** database schema migration tool engineered for **1:1 Liquibase feature parity** — compiling to a single self-contained native binary with instant startup and zero JVM dependency.
+**Dbm** is a high-performance, zero-reflection, **.NET 11 Native AOT** database schema migration tool engineered for **1:1 Liquibase feature parity** — compiling to a single self-contained native binary with instant startup and zero JVM dependency.
 
 ## Liquibase Feature Parity
 
@@ -29,24 +29,24 @@
   - Full rollback engine: `rollback` (to tag), `rollback-count`, `rollback-to-date`, `rollback-one-changeset`, `rollback-one-update`, `future-rollback-sql`, `future-rollback-count-sql`, `future-rollback-from-tag-sql`, `update-testing-rollback`, auto-rollback + explicit SQL/change/ref/empty rollbacks
   - Schema introspection, `snapshot`, `snapshot-reference`, `diff`, `diff-changelog`, `generate-changelog`
   - Static HTML `db-doc` generator, 14 built-in quality/policy `checks`, and Liquibase `flow` YAML runner
-- **~45 CLI Commands:** Supports both `--kebab-case` and `--camelCase` Liquibase flags and command aliases, `DOTSCHEMA_*` / `LIQUIBASE_*` env vars, `dotschema.properties` / `liquibase.properties`, `-Dkey=value` properties, `--output-file`, and zero-reflection `--format=json` output.
+- **~45 CLI Commands:** Supports both `--kebab-case` and `--camelCase` Liquibase flags and command aliases, `DBM_*` / `LIQUIBASE_*` env vars, `dbm.properties` / `liquibase.properties`, `-Dkey=value` properties, `--output-file`, and zero-reflection `--format=json` output.
 
 ## Solution Architecture
 
 ```text
 src/
-  DotSchema.Core/       Pure .NET 11 BCL models, 57 changes, 20 preconditions, expressions, checksums, SQL splitter, AOT JSON context
-  DotSchema.Parsers/    XML, YAML, JSON, Formatted SQL parsers & serializers, recursive loader, CSV, properties, flow YAML
-  DotSchema.Dialects/   16 SQL dialects, auto-rollback generator, JDBC URL parser, SQLite/Postgres/MySQL/Offline drivers, introspectors
-  DotSchema.Engine/     Migration engine (history, locks, preconditions, executor, rollback, snapshot/diff, db-doc, checks, flow)
-  DotSchema.Cli/        Native AOT CLI binary (`dotschema`)
+  Dbm.Core/       Pure .NET 11 BCL models, 57 changes, 20 preconditions, expressions, checksums, SQL splitter, AOT JSON context
+  Dbm.Parsers/    XML, YAML, JSON, Formatted SQL parsers & serializers, recursive loader, CSV, properties, flow YAML
+  Dbm.Dialects/   16 SQL dialects, auto-rollback generator, JDBC URL parser, SQLite/Postgres/MySQL/Offline drivers, introspectors
+  Dbm.Engine/     Migration engine (history, locks, preconditions, executor, rollback, snapshot/diff, db-doc, checks, flow)
+  Dbm.Cli/        Native AOT CLI binary (`dbm`)
 tests/
-  DotSchema.Core.Tests/
-  DotSchema.Parsers.Tests/
-  DotSchema.Dialects.Tests/
-  DotSchema.Engine.Tests/
-  DotSchema.Cli.Tests/
-  DotSchema.IntegrationTests/
+  Dbm.Core.Tests/
+  Dbm.Parsers.Tests/
+  Dbm.Dialects.Tests/
+  Dbm.Engine.Tests/
+  Dbm.Cli.Tests/
+  Dbm.IntegrationTests/
 ```
 
 ## Build, Test & Native AOT Publish
@@ -55,21 +55,21 @@ Requires **.NET 11 SDK** (`net11.0`).
 
 ```bash
 # Restore and build (Release, strict AOT/trim analyzers + TreatWarningsAsErrors)
-dotnet restore DotSchema.slnx
-dotnet build DotSchema.slnx -c Release
+dotnet restore Dbm.slnx
+dotnet build Dbm.slnx -c Release
 
 # Run all unit & integration tests
-dotnet test DotSchema.slnx -c Release
+dotnet test Dbm.slnx -c Release
 
 # Publish standalone Native AOT binary (macOS arm64 example; use linux-x64 / win-x64 as needed)
-dotnet publish src/DotSchema.Cli/DotSchema.Cli.csproj -c Release -r osx-arm64 -o artifacts/aot
+dotnet publish src/Dbm.Cli/Dbm.Cli.csproj -c Release -r osx-arm64 -o artifacts/aot
 ```
 
 If you have [`just`](https://github.com/casey/just) installed, use the included [justfile](justfile):
 
 ```bash
 just                  # list all recipes
-just install          # publish Native AOT binary + native libs to ~/.local/share/dotschema and symlink in ~/.local/bin
+just install          # publish Native AOT binary + native libs to ~/.local/share/dbm and symlink in ~/.local/bin
 just uninstall        # remove the symlink and installed files
 just reinstall        # uninstall and install fresh
 just status           # check install location, size, PATH, and version
@@ -81,7 +81,7 @@ Override the install prefix with `PREFIX=/custom/path just install` (or `PREFIX=
 
 ## Performance Benchmarks
 
-Measured on Apple Silicon (`macOS Arm64`, 10-core, `.NET 11.0.0`, Release) using `benchmarks/DotSchema.Benchmarks` (`benchmarks/baseline.json` vs `benchmarks/after.json`):
+Measured on Apple Silicon (`macOS Arm64`, 10-core, `.NET 11.0.0`, Release) using `benchmarks/Dbm.Benchmarks` (`benchmarks/baseline.json` vs `benchmarks/after.json`):
 
 | Benchmark | Before | After | Speedup | Throughput (After) | Alloc Reduction |
 |---|---:|---:|---:|---:|---:|
@@ -101,19 +101,19 @@ Measured on Apple Silicon (`macOS Arm64`, 10-core, `.NET 11.0.0`, Release) using
 | `CsvReader_20000Rows` | 8.132 ms | **4.506 ms** | **1.8x** | 4.44M rows/s | **2.4x** (14.8 MB → 6.27 MB) |
 
 - **Native AOT Binary (`osx-arm64`, Speed + StripSymbols):** `20 MB` (`20,880,824` bytes) Mach-O 64-bit arm64 executable, **0 IL2xxx/IL3xxx trim/AOT warnings**, ~`5.2 ms` per `--version` process invocation (`52.279 ms` for 10 runs).
-- **Reproduce:** `dotnet run -c Release --project benchmarks/DotSchema.Benchmarks -- --json benchmarks/after.json --aot-binary artifacts/aot/dotschema`
+- **Reproduce:** `dotnet run -c Release --project benchmarks/Dbm.Benchmarks -- --json benchmarks/after.json --aot-binary artifacts/aot/dbm`
 
 ## Example CLI Usage
 
 ```bash
 # Scaffold a new project
-dotschema init project
+dbm init project
 
 # Preview SQL without touching the database
-dotschema update-sql --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml
+dbm update-sql --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml
 
 # Apply migrations with contexts, labels, and changelog properties
-dotschema update \
+dbm update \
   --url="jdbc:sqlite:app.db" \
   --changelog-file=changelog.xml \
   --contexts="dev" \
@@ -121,27 +121,27 @@ dotschema update \
   -Dtable_prefix=app_
 
 # Check migration status and deployment history as JSON
-dotschema status --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml --format=json
-dotschema history --url="jdbc:sqlite:app.db" --format=json
+dbm status --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml --format=json
+dbm history --url="jdbc:sqlite:app.db" --format=json
 
 # Tag and rollback
-dotschema tag --url="jdbc:sqlite:app.db" --tag=v1.0
-dotschema rollback --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml --tag=v1.0
-dotschema rollback-count --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml --count=1
+dbm tag --url="jdbc:sqlite:app.db" --tag=v1.0
+dbm rollback --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml --tag=v1.0
+dbm rollback-count --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml --count=1
 
 # Snapshot, Diff, and Generate Changelog
-dotschema snapshot --url="jdbc:sqlite:app.db" --format=json
-dotschema diff --url="jdbc:sqlite:target.db" --reference-url="jdbc:sqlite:ref.db"
-dotschema generate-changelog --url="jdbc:sqlite:app.db" --changelog-file=exported.yaml
+dbm snapshot --url="jdbc:sqlite:app.db" --format=json
+dbm diff --url="jdbc:sqlite:target.db" --reference-url="jdbc:sqlite:ref.db"
+dbm generate-changelog --url="jdbc:sqlite:app.db" --changelog-file=exported.yaml
 
 # Convert between XML, YAML, JSON, and Formatted SQL
-dotschema convert-changelog --changelog-file=changelog.xml --output-file=changelog.yaml
+dbm convert-changelog --changelog-file=changelog.xml --output-file=changelog.yaml
 
 # Offline SQL generation without a live database
-dotschema update-sql --url="offline:postgresql?changeLogFile=history.csv" --changelog-file=changelog.xml
+dbm update-sql --url="offline:postgresql?changeLogFile=history.csv" --changelog-file=changelog.xml
 
 # Policy checks, HTML docs, and Flow pipelines
-dotschema checks --changelog-file=changelog.xml
-dotschema db-doc --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml --output-directory=docs/
-dotschema flow --flow-file=dotschema.flowfile.yaml
+dbm checks --changelog-file=changelog.xml
+dbm db-doc --url="jdbc:sqlite:app.db" --changelog-file=changelog.xml --output-directory=docs/
+dbm flow --flow-file=dbm.flowfile.yaml
 ```

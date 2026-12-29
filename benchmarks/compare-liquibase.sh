@@ -2,20 +2,20 @@
 set -euo pipefail
 
 TARGET="postgres"
-DOTSCHEMA_BIN=""
-PG_PORT="${DOTSCHEMA_PG_PORT:-5432}"
-PG_HOST="${DOTSCHEMA_PG_HOST:-localhost}"
-PG_USER="${DOTSCHEMA_PG_USER:-dotschema}"
-PG_PASS="${DOTSCHEMA_PG_PASSWORD:-dotschema}"
+DBM_BIN=""
+PG_PORT="${DBM_PG_PORT:-5432}"
+PG_HOST="${DBM_PG_HOST:-localhost}"
+PG_USER="${DBM_PG_USER:-dbm}"
+PG_PASS="${DBM_PG_PASSWORD:-dbm}"
 
 for arg in "$@"; do
   case "$arg" in
     --target=*) TARGET="${arg#--target=}" ;;
     --target) shift_next="target" ;;
-    --dotschema=*) DOTSCHEMA_BIN="${arg#--dotschema=}" ;;
+    --dbm=*) DBM_BIN="${arg#--dbm=}" ;;
     --port=*) PG_PORT="${arg#--port=}" ;;
     -h|--help)
-      echo "Usage: $0 [--target=postgres|sqlite] [--dotschema=/path/to/dotschema] [--port=5432]"
+      echo "Usage: $0 [--target=postgres|sqlite] [--dbm=/path/to/dbm] [--port=5432]"
       exit 0
       ;;
     *)
@@ -28,13 +28,13 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-if [[ -z "$DOTSCHEMA_BIN" ]]; then
-  if [[ -x "$REPO_ROOT/artifacts/aot/dotschema" ]]; then
-    DOTSCHEMA_BIN="$REPO_ROOT/artifacts/aot/dotschema"
-  elif command -v dotschema >/dev/null 2>&1; then
-    DOTSCHEMA_BIN="$(command -v dotschema)"
+if [[ -z "$DBM_BIN" ]]; then
+  if [[ -x "$REPO_ROOT/artifacts/aot/dbm" ]]; then
+    DBM_BIN="$REPO_ROOT/artifacts/aot/dbm"
+  elif command -v dbm >/dev/null 2>&1; then
+    DBM_BIN="$(command -v dbm)"
   else
-    echo "Error: dotschema binary not found. Run 'just publish' or pass --dotschema=<path>." >&2
+    echo "Error: dbm binary not found. Run 'just publish' or pass --dbm=<path>." >&2
     exit 1
   fi
 fi
@@ -237,7 +237,7 @@ query_scalar_sqlite() {
 
 if [[ "$TARGET" == "postgres" ]]; then
   LB_URL="jdbc:postgresql://${PG_HOST}:${PG_PORT}/liquibase_bench"
-  DS_URL="jdbc:postgresql://${PG_HOST}:${PG_PORT}/dotschema_bench"
+  DS_URL="jdbc:postgresql://${PG_HOST}:${PG_PORT}/dbm_bench"
   AUTH_ARGS=(--username="$PG_USER" --password="$PG_PASS")
   LABEL="PostgreSQL 17 (localhost:${PG_PORT})"
 elif [[ "$TARGET" == "sqlite" ]]; then
@@ -256,42 +256,42 @@ else
   exit 1
 fi
 
-echo "Running head-to-head benchmark: Liquibase vs DotSchema AOT"
+echo "Running head-to-head benchmark: Liquibase vs Dbm AOT"
 echo "Target:    $LABEL"
-echo "DotSchema: $DOTSCHEMA_BIN"
+echo "Dbm: $DBM_BIN"
 echo "Liquibase: $(command -v liquibase)"
 echo ""
 
 # 1. --version (median of 3 warm runs)
 LB_VER=$(avg_time_ms 3 liquibase --version)
-DS_VER=$(avg_time_ms 3 "$DOTSCHEMA_BIN" --version)
+DS_VER=$(avg_time_ms 3 "$DBM_BIN" --version)
 
 # 2. update (10 changesets)
 if [[ "$TARGET" == "postgres" ]]; then
   reset_pg liquibase_bench
-  reset_pg dotschema_bench
+  reset_pg dbm_bench
   LB_U10_URL="$LB_URL"; DS_U10_URL="$DS_URL"
 else
   LB_U10_URL="jdbc:sqlite:${LB_DB10}"; DS_U10_URL="jdbc:sqlite:${DS_DB10}"
 fi
 LB_U10=$(time_ms liquibase --url="$LB_U10_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-10.xml" update)
-DS_U10=$(time_ms "$DOTSCHEMA_BIN" --url="$DS_U10_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-10.xml" update)
+DS_U10=$(time_ms "$DBM_BIN" --url="$DS_U10_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-10.xml" update)
 
 # 3. update (200 changesets)
 if [[ "$TARGET" == "postgres" ]]; then
   reset_pg liquibase_bench
-  reset_pg dotschema_bench
+  reset_pg dbm_bench
   LB_U200_URL="$LB_URL"; DS_U200_URL="$DS_URL"
 else
   LB_U200_URL="jdbc:sqlite:${LB_DB200}"; DS_U200_URL="jdbc:sqlite:${DS_DB200}"
 fi
 LB_U200=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update)
-DS_U200=$(time_ms "$DOTSCHEMA_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update)
+DS_U200=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update)
 
 # Verify identical DATABASECHANGELOG row counts after 200 changesets
 if [[ "$TARGET" == "postgres" ]]; then
   LB_C200="$(query_scalar_pg liquibase_bench 'SELECT COUNT(*) FROM databasechangelog;')"
-  DS_C200="$(query_scalar_pg dotschema_bench 'SELECT COUNT(*) FROM databasechangelog;')"
+  DS_C200="$(query_scalar_pg dbm_bench 'SELECT COUNT(*) FROM databasechangelog;')"
 else
   LB_C200="$(query_scalar_sqlite "$LB_DB200" 'SELECT COUNT(*) FROM DATABASECHANGELOG;')"
   DS_C200="$(query_scalar_sqlite "$DS_DB200" 'SELECT COUNT(*) FROM DATABASECHANGELOG;')"
@@ -299,48 +299,48 @@ fi
 
 # 4. status (after 200 changesets)
 LB_STATUS=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" status)
-DS_STATUS=$(time_ms "$DOTSCHEMA_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" status)
+DS_STATUS=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" status)
 
 # 5. history (after 200 changesets)
 LB_HIST=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} history)
-DS_HIST=$(time_ms "$DOTSCHEMA_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} history)
+DS_HIST=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} history)
 
 # 6. rollback-count (50 changesets)
 LB_RB=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" rollback-count --count=50)
-DS_RB=$(time_ms "$DOTSCHEMA_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" rollback-count --count=50)
+DS_RB=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" rollback-count --count=50)
 
 # 7. update-sql (200 changesets dry-run on fresh DB)
 if [[ "$TARGET" == "postgres" ]]; then
   reset_pg liquibase_bench
-  reset_pg dotschema_bench
+  reset_pg dbm_bench
 else
   LB_USQL_URL="jdbc:sqlite:${TMPDIR_WORK}/lb-sql.db"
   DS_USQL_URL="jdbc:sqlite:${TMPDIR_WORK}/ds-sql.db"
   LB_U200_URL="$LB_USQL_URL"; DS_U200_URL="$DS_USQL_URL"
 fi
 LB_SQL=$(time_ms liquibase --url="$LB_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update-sql 2>/dev/null || echo "N/A")
-DS_SQL=$(time_ms "$DOTSCHEMA_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update-sql)
+DS_SQL=$(time_ms "$DBM_BIN" --url="$DS_U200_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-200.xml" update-sql)
 
 # 8. loadData (10,000 CSV rows)
 if [[ "$TARGET" == "postgres" ]]; then
   reset_pg liquibase_bench
-  reset_pg dotschema_bench
+  reset_pg dbm_bench
   LB_LD_URL="$LB_URL"; DS_LD_URL="$DS_URL"
 else
   LB_LD_URL="jdbc:sqlite:${LB_DBLD}"; DS_LD_URL="jdbc:sqlite:${DS_DBLD}"
 fi
 LB_LD=$(time_ms liquibase --url="$LB_LD_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-loaddata.xml" update)
-DS_LD=$(time_ms "$DOTSCHEMA_BIN" --url="$DS_LD_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-loaddata.xml" update)
+DS_LD=$(time_ms "$DBM_BIN" --url="$DS_LD_URL" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} --search-path="$TMPDIR_WORK" --changelog-file="changelog-loaddata.xml" update)
 
 if [[ "$TARGET" == "postgres" ]]; then
   LB_LDR="$(query_scalar_pg liquibase_bench 'SELECT COUNT(*) FROM load_bench;')"
-  DS_LDR="$(query_scalar_pg dotschema_bench 'SELECT COUNT(*) FROM load_bench;')"
+  DS_LDR="$(query_scalar_pg dbm_bench 'SELECT COUNT(*) FROM load_bench;')"
 else
   LB_LDR="$(query_scalar_sqlite "$LB_DBLD" 'SELECT COUNT(*) FROM load_bench;')"
   DS_LDR="$(query_scalar_sqlite "$DS_DBLD" 'SELECT COUNT(*) FROM load_bench;')"
 fi
 
-echo "| Workload | Liquibase 4.33.0 (ms) | DotSchema AOT (ms) | Speedup |"
+echo "| Workload | Liquibase 4.33.0 (ms) | Dbm AOT (ms) | Speedup |"
 echo "|---|---:|---:|---:|"
 printf "| \`--version\` (warm median) | %s | %s | **%s** |\n" "$LB_VER" "$DS_VER" "$(speedup_str "$LB_VER" "$DS_VER")"
 printf "| \`update\` (10 changesets) | %s | %s | **%s** |\n" "$LB_U10" "$DS_U10" "$(speedup_str "$LB_U10" "$DS_U10")"
@@ -351,8 +351,8 @@ printf "| \`rollback-count\` (50 changesets) | %s | %s | **%s** |\n" "$LB_RB" "$
 printf "| \`update-sql\` (200 changesets) | %s | %s | **%s** |\n" "$LB_SQL" "$DS_SQL" "$(speedup_str "$LB_SQL" "$DS_SQL")"
 printf "| \`loadData\` (10,000 CSV rows) | %s | %s | **%s** |\n" "$LB_LD" "$DS_LD" "$(speedup_str "$LB_LD" "$DS_LD")"
 echo ""
-echo "Parity check: DATABASECHANGELOG rows (200 cs) — Liquibase=$LB_C200, DotSchema=$DS_C200"
-echo "Parity check: load_bench rows (10k CSV)      — Liquibase=$LB_LDR, DotSchema=$DS_LDR"
+echo "Parity check: DATABASECHANGELOG rows (200 cs) — Liquibase=$LB_C200, Dbm=$DS_C200"
+echo "Parity check: load_bench rows (10k CSV)      — Liquibase=$LB_LDR, Dbm=$DS_LDR"
 
 if [[ "$LB_C200" != "$DS_C200" || "$LB_LDR" != "$DS_LDR" ]]; then
   echo "WARNING: Row count mismatch detected!" >&2

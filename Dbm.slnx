@@ -1,0 +1,13 @@
+<Solution>
+  <Project Path="src/Dbm.Cli/Dbm.Cli.csproj" />
+  <Project Path="src/Dbm.Core/Dbm.Core.csproj" />
+  <Project Path="src/Dbm.Dialects/Dbm.Dialects.csproj" />
+  <Project Path="src/Dbm.Engine/Dbm.Engine.csproj" />
+  <Project Path="src/Dbm.Parsers/Dbm.Parsers.csproj" />
+  <Project Path="tests/Dbm.Cli.Tests/Dbm.Cli.Tests.csproj" />
+  <Project Path="tests/Dbm.Core.Tests/Dbm.Core.Tests.csproj" />
+  <Project Path="tests/Dbm.Dialects.Tests/Dbm.Dialects.Tests.csproj" />
+  <Project Path="tests/Dbm.Engine.Tests/Dbm.Engine.Tests.csproj" />
+  <Project Path="tests/Dbm.IntegrationTests/Dbm.IntegrationTests.csproj" />
+  <Project Path="tests/Dbm.Parsers.Tests/Dbm.Parsers.Tests.csproj" />
+</Solution>

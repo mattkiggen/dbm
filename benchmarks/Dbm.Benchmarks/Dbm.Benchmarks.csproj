@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Dbm.Benchmarks</RootNamespace>
+    <AssemblyName>Dbm.Benchmarks</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Dbm.Core\Dbm.Core.csproj" />
+    <ProjectReference Include="..\..\src\Dbm.Parsers\Dbm.Parsers.csproj" />
+    <ProjectReference Include="..\..\src\Dbm.Dialects\Dbm.Dialects.csproj" />
+    <ProjectReference Include="..\..\src\Dbm.Engine\Dbm.Engine.csproj" />
+    <ProjectReference Include="..\..\src\Dbm.Cli\Dbm.Cli.csproj" />
+  </ItemGroup>
+</Project>

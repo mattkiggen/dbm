@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Dbm.Core</RootNamespace>
+    <AssemblyName>Dbm.Core</AssemblyName>
+  </PropertyGroup>
+</Project>

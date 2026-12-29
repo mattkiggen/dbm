@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Dbm.Cli</RootNamespace>
+    <AssemblyName>dbm</AssemblyName>
+    <PublishAot>true</PublishAot>
+    <TrimMode>full</TrimMode>
+    <OptimizationPreference>Speed</OptimizationPreference>
+    <StripSymbols>true</StripSymbols>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Dbm.Core\Dbm.Core.csproj" />
+    <ProjectReference Include="..\Dbm.Parsers\Dbm.Parsers.csproj" />
+    <ProjectReference Include="..\Dbm.Dialects\Dbm.Dialects.csproj" />
+    <ProjectReference Include="..\Dbm.Engine\Dbm.Engine.csproj" />
+  </ItemGroup>
+</Project>

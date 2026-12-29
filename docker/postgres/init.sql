@@ -1,2 +1,2 @@
-CREATE DATABASE dotschema_bench OWNER dotschema;
-CREATE DATABASE liquibase_bench OWNER dotschema;
+CREATE DATABASE dbm_bench OWNER dbm;
+CREATE DATABASE liquibase_bench OWNER dbm;
